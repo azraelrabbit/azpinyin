@@ -5,10 +5,14 @@ mod tray;
 
 use std::env;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
+#[cfg(windows)]
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,10 +23,11 @@ use azpinyin_core::{
 use azpinyin_lm::seed::build_seed_lexicon;
 use azpinyin_lm::{GramModel, Lexicon, UserDict};
 use azpinyin_proto::{
-    CandidateItem, CaretRect, DaemonRequest, DaemonResponse, PopupModel, MOD_ALT, MOD_CTRL,
-    MOD_META, MOD_SHIFT,
+    CandidateItem, CaretRect, DaemonRequest, DaemonResponse, PopupModel, ThemeModel, MOD_ALT,
+    MOD_CTRL, MOD_META, MOD_SHIFT,
 };
 
+#[allow(dead_code)]
 #[derive(Debug)]
 enum UiCommand {
     Update(PopupModel),
@@ -42,6 +47,8 @@ struct DaemonState {
     engine: Engine,
     config_path: PathBuf,
     user_dict_path: PathBuf,
+    current_theme: Theme,
+    pending_toast: Option<PopupModel>,
     last_caret: CaretRect,
     commits_since_save: usize,
     ui_tx: Sender<UiCommand>,
@@ -53,6 +60,7 @@ impl DaemonState {
             DaemonRequest::Ping => DaemonResponse::Ack,
             DaemonRequest::FocusChange { app_id, window_id } => {
                 let snap = self.engine.on_focus_change(&app_id, window_id);
+                self.pending_toast = None;
                 ACTIVE_TSF_HWND.store(window_id, Ordering::Relaxed);
                 ENGINE_COMPOSING.store(false, Ordering::Relaxed);
                 println!(
@@ -64,6 +72,7 @@ impl DaemonState {
             }
             DaemonRequest::Blur => {
                 self.engine.clear_composition();
+                self.pending_toast = None;
                 ACTIVE_TSF_HWND.store(0, Ordering::Relaxed);
                 ENGINE_COMPOSING.store(false, Ordering::Relaxed);
                 let _ = self.ui_tx.send(UiCommand::Hide);
@@ -82,8 +91,61 @@ impl DaemonState {
                 DaemonResponse::Ack
             }
             DaemonRequest::GetPopup => {
-                let popup = snapshot_to_popup(&self.engine.snapshot(), self.last_caret);
-                DaemonResponse::Popup(popup)
+                if self.engine.is_composing() {
+                    self.pending_toast = None;
+                    let popup = snapshot_to_popup(&self.engine.snapshot(), self.last_caret);
+                    DaemonResponse::Popup(popup)
+                } else if let Some(toast) = self.pending_toast.take() {
+                    DaemonResponse::Popup(toast)
+                } else {
+                    let popup = snapshot_to_popup(&self.engine.snapshot(), self.last_caret);
+                    DaemonResponse::Popup(popup)
+                }
+            }
+            DaemonRequest::GetTheme => DaemonResponse::Theme(theme_to_model(&self.current_theme)),
+            DaemonRequest::SetThemePreset(preset_id) => {
+                let mut cfg = AppConfig::load_or_default(&self.config_path);
+                cfg.theme_preset = preset_id;
+                cfg.custom_background = None;
+                cfg.custom_highlight_bg = None;
+                cfg.custom_text = None;
+                let _ = cfg.save(&self.config_path);
+                cfg.apply_to_engine(&mut self.engine);
+                CTRL_SPACE_ENABLED.store(cfg.toggle_lang_ctrl_space, Ordering::Relaxed);
+                let theme = cfg.resolved_theme();
+                self.current_theme = theme.clone();
+                let _ = self.ui_tx.send(UiCommand::SetTheme(theme));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::ToggleLanguage => {
+                self.engine.clear_composition();
+                self.engine.state_mgr.toggle_language();
+                ENGINE_COMPOSING.store(false, Ordering::Relaxed);
+                let snap = self.engine.snapshot();
+                println!(
+                    "[daemon] toggle lang -> {:?} / {:?}",
+                    snap.state.language, snap.state.punctuation
+                );
+                let status = mode_toast_popup(&snap, self.last_caret);
+                self.pending_toast = Some(status.clone());
+                let _ = self
+                    .ui_tx
+                    .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::TogglePunctuation => {
+                self.engine.state_mgr.toggle_punctuation();
+                let snap = self.engine.snapshot();
+                println!(
+                    "[daemon] toggle punct -> {:?} / {:?}",
+                    snap.state.language, snap.state.punctuation
+                );
+                let status = mode_toast_popup(&snap, self.last_caret);
+                self.pending_toast = Some(status.clone());
+                let _ = self
+                    .ui_tx
+                    .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                DaemonResponse::Ack
             }
             DaemonRequest::ReloadConfig => {
                 let cfg = AppConfig::load_or_default(&self.config_path);
@@ -96,7 +158,9 @@ impl DaemonState {
                 } else {
                     self.engine.user_dict = UserDict::new();
                 }
-                let _ = self.ui_tx.send(UiCommand::SetTheme(cfg.resolved_theme()));
+                let theme = cfg.resolved_theme();
+                self.current_theme = theme.clone();
+                let _ = self.ui_tx.send(UiCommand::SetTheme(theme));
                 DaemonResponse::Ack
             }
             DaemonRequest::TestKey {
@@ -125,6 +189,10 @@ impl DaemonState {
                 if caret.width > 0 || caret.height > 0 || caret.x != 0 || caret.y != 0 {
                     self.last_caret = caret;
                 }
+                // Undo immediately-preceding self-learning boost on idle Backspace (needed on macOS IMKit which skips TestKey)
+                if vkey == 0x08 && pressed && mods == 0 && !self.engine.is_composing() {
+                    let _ = self.engine.on_idle_backspace();
+                }
                 let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
                     return DaemonResponse::KeyResult {
                         handled: false,
@@ -133,7 +201,7 @@ impl DaemonState {
                     };
                 };
 
-                // Solo Shift/Ctrl-tap release sent from TSF triggers ToggleLanguage cleanly
+                // Solo Shift/Ctrl-tap release sent from TSF / IMKit triggers ToggleLanguage cleanly
                 if !pressed
                     && matches!(
                         ev.code,
@@ -158,10 +226,12 @@ impl DaemonState {
                         let next_state = out.snapshot.state;
                         if next_state != prev_state {
                             let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                            self.pending_toast = Some(status.clone());
                             let _ = self
                                 .ui_tx
                                 .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
                         } else {
+                            self.pending_toast = None;
                             let _ = self.ui_tx.send(UiCommand::Hide);
                         }
                         return DaemonResponse::KeyResult {
@@ -189,6 +259,7 @@ impl DaemonState {
 
                 ENGINE_COMPOSING.store(out.snapshot.is_composing, Ordering::Relaxed);
                 if out.snapshot.is_composing {
+                    self.pending_toast = None;
                     let popup = snapshot_to_popup(&out.snapshot, self.last_caret);
                     let _ = self.ui_tx.send(UiCommand::Update(popup));
                 } else if out.snapshot.state != prev_state {
@@ -197,10 +268,12 @@ impl DaemonState {
                         out.snapshot.state.language, out.snapshot.state.punctuation
                     );
                     let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                    self.pending_toast = Some(status.clone());
                     let _ = self
                         .ui_tx
                         .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
                 } else {
+                    self.pending_toast = None;
                     let _ = self.ui_tx.send(UiCommand::Hide);
                 }
 
@@ -211,6 +284,30 @@ impl DaemonState {
                 }
             }
         }
+    }
+}
+
+fn theme_to_model(t: &Theme) -> ThemeModel {
+    ThemeModel {
+        id: t.id.clone(),
+        layout: t.layout.as_str().to_string(),
+        font_family: t.font_family.clone(),
+        font_size: t.font_size,
+        preedit_font_size: t.preedit_font_size,
+        corner_radius: t.corner_radius,
+        item_radius: t.item_radius,
+        padding_x: t.padding_x,
+        padding_y: t.padding_y,
+        item_gap: t.item_gap,
+        background: t.background.to_hex(),
+        border: t.border.to_hex(),
+        text: t.text.to_hex(),
+        preedit_text: t.preedit_text.to_hex(),
+        comment_text: t.comment_text.to_hex(),
+        highlight_bg: t.highlight_bg.to_hex(),
+        highlight_text: t.highlight_text.to_hex(),
+        badge_bg: t.badge_bg.to_hex(),
+        badge_text: t.badge_text.to_hex(),
     }
 }
 
@@ -345,6 +442,37 @@ fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> 
     })
 }
 
+fn macos_app_support_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        env::var("HOME").ok().map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("azpinyin")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn is_installed_on_macos() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = env::current_exe() {
+            let s = exe.to_string_lossy();
+            return !s.contains("/target/debug/") && !s.contains("/target/release/");
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 fn resolve_data_file(cli_opt: Option<PathBuf>, default_rel: &str) -> PathBuf {
     if let Some(p) = cli_opt {
         return p;
@@ -369,7 +497,19 @@ fn resolve_data_file(cli_opt: Option<PathBuf>, default_rel: &str) -> PathBuf {
             }
             dir = d.parent();
         }
+        if let Some(app_sup) = macos_app_support_dir() {
+            let cand = app_sup.join(default_rel);
+            if cand.exists() {
+                return cand;
+            }
+        }
         if let Some(cand) = fallback_dir_match {
+            return cand;
+        }
+    }
+    if let Some(app_sup) = macos_app_support_dir() {
+        let cand = app_sup.join(default_rel);
+        if cand.exists() {
             return cand;
         }
     }
@@ -391,6 +531,12 @@ fn resolve_user_file(cli_opt: Option<PathBuf>, filename: &str) -> PathBuf {
     if is_installed_under_program_files() {
         if let Ok(appdata) = env::var("APPDATA") {
             let dir = PathBuf::from(appdata).join("azpinyin");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join(filename);
+        }
+    }
+    if is_installed_on_macos() {
+        if let Some(dir) = macos_app_support_dir() {
             let _ = std::fs::create_dir_all(&dir);
             return dir.join(filename);
         }
@@ -428,11 +574,44 @@ fn acquire_single_instance_guard() -> Option<isize> {
     Some(handle as isize)
 }
 
+#[cfg(unix)]
+fn acquire_unix_single_instance_guard() -> Option<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let lock_path = azpinyin_proto::unix_lock_path();
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    Some(file)
+}
+
 fn main() {
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance_guard() {
         Some(h) => h,
         None => return,
+    };
+    #[cfg(unix)]
+    let _instance_guard = match acquire_unix_single_instance_guard() {
+        Some(f) => f,
+        None => {
+            eprintln!("[daemon] Another azpinyin-daemon instance is already running, exiting.");
+            return;
+        }
     };
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -548,6 +727,8 @@ fn main() {
         engine,
         config_path,
         user_dict_path,
+        current_theme: initial_theme.clone(),
+        pending_toast: None,
         last_caret: CaretRect::default(),
         commits_since_save: 0,
         ui_tx,
@@ -726,14 +907,9 @@ fn run_windows_ui_loop(
                     TrayAction::OpenSettings => spawn_native_settings(&state),
                     TrayAction::SetThemePreset(preset_id) => {
                         if let Ok(mut guard) = state.lock() {
-                            let mut cfg = AppConfig::load_or_default(&guard.config_path);
-                            cfg.theme_preset = preset_id.to_string();
-                            cfg.custom_background = None;
-                            cfg.custom_highlight_bg = None;
-                            cfg.custom_text = None;
-                            let _ = cfg.save(&guard.config_path);
-                            cfg.apply_to_engine(&mut guard.engine);
-                            let _ = popup.set_theme(cfg.resolved_theme());
+                            let _ = guard.handle_request(DaemonRequest::SetThemePreset(
+                                preset_id.to_string(),
+                            ));
                         }
                     }
                     TrayAction::ReloadConfig => {
@@ -807,25 +983,73 @@ fn send_synthetic_vk(vk: u16) {
 #[cfg(unix)]
 mod unix_ipc {
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::Duration;
 
     use azpinyin_proto::{unix_socket_path, DaemonRequest, DaemonResponse};
 
     use super::DaemonState;
 
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn handle_shutdown_signal(_sig: i32) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    fn install_signal_handlers() {
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        const SIGPIPE: i32 = 13;
+        const SIG_IGN: usize = 1;
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            signal(SIGPIPE, SIG_IGN);
+            signal(SIGINT, handle_shutdown_signal as *const () as usize);
+            signal(SIGTERM, handle_shutdown_signal as *const () as usize);
+        }
+    }
+
     pub fn run_unix_socket_server(state: Arc<Mutex<DaemonState>>) {
+        install_signal_handlers();
+
         let sock_path = unix_socket_path();
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).expect("bind unix domain socket");
-        println!("[daemon] Ready on Unix Domain Socket {sock_path}");
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
+        println!("[daemon] Ready on Unix Domain Socket {sock_path} (mode 0600)");
 
-        for stream in listener.incoming().flatten() {
-            let st = Arc::clone(&state);
-            thread::spawn(move || handle_unix_client(stream, st));
+        while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let st = Arc::clone(&state);
+                    thread::spawn(move || handle_unix_client(stream, st));
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("[daemon] Unix accept error: {e}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
         }
+
+        // Graceful exit: persist self-learned user dictionary and clean up socket
+        if let Ok(guard) = state.lock() {
+            let _ = guard.engine.user_dict.save_tsv(&guard.user_dict_path);
+        }
+        let _ = fs::remove_file(&sock_path);
+        println!("[daemon] Shutdown complete.");
     }
 
     fn handle_unix_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
@@ -839,11 +1063,14 @@ mod unix_ipc {
                 break;
             }
             if let Some(req) = DaemonRequest::decode_line(&line) {
-                let resp = if let Ok(mut guard) = state.lock() {
+                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.handle_request(req)
-                } else {
+                }))
+                .unwrap_or_else(|_| {
+                    eprintln!("[daemon] Recovered from panic while handling Unix IPC request");
                     DaemonResponse::Ack
-                };
+                });
                 let out = resp.encode_line();
                 if stream.write_all(out.as_bytes()).is_err() || stream.flush().is_err() {
                     break;
@@ -1007,6 +1234,8 @@ mod tests {
             engine,
             config_path: PathBuf::from("nonexistent.toml"),
             user_dict_path: std::env::temp_dir().join("azpinyin_daemon_test_ud.tsv"),
+            current_theme: Theme::fluent_dark(),
+            pending_toast: None,
             last_caret: CaretRect {
                 x: 100,
                 y: 200,
@@ -1076,5 +1305,28 @@ mod tests {
             }
         }
         assert!(saw_update);
+
+        // Verify GetTheme & ToggleLanguage -> pending toast via GetPopup (macOS flow)
+        assert!(matches!(
+            st.handle_request(DaemonRequest::GetTheme),
+            DaemonResponse::Theme(t) if t.id == "fluent_dark"
+        ));
+        assert_eq!(
+            st.handle_request(DaemonRequest::ToggleLanguage),
+            DaemonResponse::Ack
+        );
+        match st.handle_request(DaemonRequest::GetPopup) {
+            DaemonResponse::Popup(p) => {
+                assert!(p.visible);
+                assert!(p.candidates.is_empty());
+                assert_eq!(p.language_badge, "英");
+            }
+            other => panic!("expected mode toast popup, got {other:?}"),
+        }
+        // Second GetPopup after consuming toast should be hidden
+        match st.handle_request(DaemonRequest::GetPopup) {
+            DaemonResponse::Popup(p) => assert!(!p.visible),
+            other => panic!("expected hidden popup, got {other:?}"),
+        }
     }
 }

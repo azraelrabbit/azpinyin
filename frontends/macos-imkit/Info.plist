@@ -22,10 +22,16 @@
     <string>1</string>
     <key>LSBackgroundOnly</key>
     <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
     <key>InputMethodConnectionName</key>
     <string>AzPinyin_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>AzPinyinController</string>
+    <key>TISInputSourceID</key>
+    <string>dev.azpinyin.inputmethod.AzPinyin</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>

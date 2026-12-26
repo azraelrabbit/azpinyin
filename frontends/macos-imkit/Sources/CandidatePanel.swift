@@ -1,9 +1,86 @@
 import Cocoa
 
-/// Pure native macOS non-activating floating candidate panel (AppKit + CoreGraphics + NSVisualEffectView).
-/// Zero WebView, zero focus stealing.
+struct PanelTheme {
+    var id: String = "fluent_dark"
+    var isVertical: Bool = false
+    var fontFamily: String = "PingFang SC"
+    var fontSize: CGFloat = 16.0
+    var preeditFontSize: CGFloat = 13.5
+    var cornerRadius: CGFloat = 10.0
+    var itemRadius: CGFloat = 6.0
+    var paddingX: CGFloat = 12.0
+    var paddingY: CGFloat = 9.0
+    var itemGap: CGFloat = 10.0
+    var background: NSColor = NSColor(calibratedRed: 28 / 255, green: 30 / 255, blue: 36 / 255, alpha: 245 / 255)
+    var border: NSColor = NSColor(calibratedRed: 66 / 255, green: 72 / 255, blue: 86 / 255, alpha: 220 / 255)
+    var text: NSColor = NSColor(calibratedRed: 236 / 255, green: 240 / 255, blue: 248 / 255, alpha: 1)
+    var preeditText: NSColor = NSColor(calibratedRed: 138 / 255, green: 180 / 255, blue: 248 / 255, alpha: 1)
+    var commentText: NSColor = NSColor(calibratedRed: 142 / 255, green: 150 / 255, blue: 168 / 255, alpha: 1)
+    var highlightBg: NSColor = NSColor(calibratedRed: 52 / 255, green: 114 / 255, blue: 232 / 255, alpha: 1)
+    var highlightText: NSColor = .white
+    var badgeBg: NSColor = NSColor(calibratedRed: 46 / 255, green: 52 / 255, blue: 64 / 255, alpha: 1)
+    var badgeText: NSColor = NSColor(calibratedRed: 174 / 255, green: 203 / 255, blue: 250 / 255, alpha: 1)
+
+    static func parseWireLine(_ line: String) -> PanelTheme? {
+        let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
+        guard parts.count >= 20, parts[0] == "THEME" else { return nil }
+        var t = PanelTheme()
+        t.id = wireUnesc(String(parts[1]))
+        t.isVertical = wireUnesc(String(parts[2])).lowercased() == "vertical"
+        t.fontFamily = wireUnesc(String(parts[3]))
+        if let v = Double(parts[4]) { t.fontSize = CGFloat(max(11.0, min(28.0, v))) }
+        if let v = Double(parts[5]) { t.preeditFontSize = CGFloat(max(10.5, min(24.0, v))) }
+        if let v = Double(parts[6]) { t.cornerRadius = CGFloat(max(0.0, min(20.0, v))) }
+        if let v = Double(parts[7]) { t.itemRadius = CGFloat(max(0.0, min(14.0, v))) }
+        if let v = Double(parts[8]) { t.paddingX = CGFloat(max(6.0, min(24.0, v))) }
+        if let v = Double(parts[9]) { t.paddingY = CGFloat(max(4.0, min(20.0, v))) }
+        if let v = Double(parts[10]) { t.itemGap = CGFloat(max(4.0, min(24.0, v))) }
+        if let c = parseHexColor(wireUnesc(String(parts[11]))) { t.background = c }
+        if let c = parseHexColor(wireUnesc(String(parts[12]))) { t.border = c }
+        if let c = parseHexColor(wireUnesc(String(parts[13]))) { t.text = c }
+        if let c = parseHexColor(wireUnesc(String(parts[14]))) { t.preeditText = c }
+        if let c = parseHexColor(wireUnesc(String(parts[15]))) { t.commentText = c }
+        if let c = parseHexColor(wireUnesc(String(parts[16]))) { t.highlightBg = c }
+        if let c = parseHexColor(wireUnesc(String(parts[17]))) { t.highlightText = c }
+        if let c = parseHexColor(wireUnesc(String(parts[18]))) { t.badgeBg = c }
+        if let c = parseHexColor(wireUnesc(String(parts[19]))) { t.badgeText = c }
+        return t
+    }
+}
+
+private func parseHexColor(_ raw: String) -> NSColor? {
+    let hex = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "#", with: "")
+    guard hex.count == 6 || hex.count == 8, let val = UInt64(hex, radix: 16) else { return nil }
+    if hex.count == 6 {
+        let r = CGFloat((val >> 16) & 0xFF) / 255.0
+        let g = CGFloat((val >> 8) & 0xFF) / 255.0
+        let b = CGFloat(val & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+    } else {
+        let r = CGFloat((val >> 24) & 0xFF) / 255.0
+        let g = CGFloat((val >> 16) & 0xFF) / 255.0
+        let b = CGFloat((val >> 8) & 0xFF) / 255.0
+        let a = CGFloat(val & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: a)
+    }
+}
+
+/// Pure native macOS non-activating floating candidate panel (AppKit + CoreGraphics).
+/// Supports full theme parity with Windows Direct2D, horizontal & vertical layouts,
+/// zero-focus-steal mouse candidate clicks, pager arrows, multi-monitor clamping, and Mode Toast auto-hide.
 final class CandidatePanel: NSPanel {
     private let contentViewBox = CandidateContentView()
+    private var toastWorkItem: DispatchWorkItem?
+
+    var onSelectCandidate: ((Int, String) -> Void)? {
+        didSet { contentViewBox.onSelectCandidate = onSelectCandidate }
+    }
+    var onPagePrev: (() -> Void)? {
+        didSet { contentViewBox.onPagePrev = onPagePrev }
+    }
+    var onPageNext: (() -> Void)? {
+        didSet { contentViewBox.onPageNext = onPageNext }
+    }
 
     init() {
         super.init(
@@ -13,36 +90,38 @@ final class CandidatePanel: NSPanel {
             defer: false
         )
         isFloatingPanel = true
-        level = .popUpMenu
+        // Float cleanly above popUpMenu, Spotlight, and full-screen spaces
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         backgroundColor = .clear
         isOpaque = false
         hasShadow = true
         ignoresMouseEvents = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 76))
-        visual.material = .hudWindow
-        visual.state = .active
-        visual.blendingMode = .behindWindow
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = 10
-        visual.layer?.masksToBounds = true
-        visual.autoresizingMask = [.width, .height]
-
-        contentViewBox.frame = visual.bounds
+        contentViewBox.frame = NSRect(x: 0, y: 0, width: 280, height: 76)
         contentViewBox.autoresizingMask = [.width, .height]
-        visual.addSubview(contentViewBox)
-        self.contentView = visual
+        self.contentView = contentViewBox
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    func applyThemeWireLine(_ line: String) {
+        if let theme = PanelTheme.parseWireLine(line) {
+            contentViewBox.setTheme(theme)
+        }
+    }
+
     func hidePanel() {
+        toastWorkItem?.cancel()
+        toastWorkItem = nil
         orderOut(nil)
     }
 
     func updateFromWireLine(_ line: String, anchorRect: NSRect) {
+        toastWorkItem?.cancel()
+        toastWorkItem = nil
+
         let trimmed = line.trimmingCharacters(in: .newlines)
         let parts = trimmed.split(separator: "\t", omittingEmptySubsequences: false)
         guard parts.count >= 10, parts[0] == "POPUP" else {
@@ -57,6 +136,8 @@ final class CandidatePanel: NSPanel {
         let preedit = wireUnesc(String(parts[2]))
         let badge = "\(wireUnesc(String(parts[3]))) · \(wireUnesc(String(parts[4])))"
         let highlighted = Int(parts[5]) ?? 0
+        let hasPrevPage = parts[7] == "1"
+        let hasNextPage = parts[8] == "1"
 
         var items: [(String, String, String)] = []
         for rawItem in parts.dropFirst(10) {
@@ -66,110 +147,309 @@ final class CandidatePanel: NSPanel {
             }
         }
 
-        let size = contentViewBox.update(preedit: preedit, badge: badge, items: items, highlighted: highlighted)
-        var origin = NSPoint(x: anchorRect.origin.x, y: anchorRect.origin.y - size.height - 6)
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorRect.origin) }) ?? NSScreen.main {
-            let vf = screen.visibleFrame
+        if preedit.isEmpty && items.isEmpty {
+            hidePanel()
+            return
+        }
+
+        let effectiveAnchor: NSRect
+        if anchorRect.origin.x == 0 && anchorRect.origin.y == 0 && anchorRect.size.width == 0 && anchorRect.size.height == 0 {
+            let pt = NSEvent.mouseLocation
+            effectiveAnchor = NSRect(x: pt.x, y: pt.y, width: 2, height: 22)
+        } else {
+            effectiveAnchor = anchorRect
+        }
+
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(effectiveAnchor.origin) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(effectiveAnchor) })
+            ?? NSScreen.main
+        let maxPanelWidth: CGFloat = min(1400, max(480, (screen?.visibleFrame.width ?? 1280) - 24))
+
+        let size = contentViewBox.update(
+            preedit: preedit,
+            badge: badge,
+            items: items,
+            highlighted: highlighted,
+            hasPrevPage: hasPrevPage,
+            hasNextPage: hasNextPage,
+            maxWidth: maxPanelWidth
+        )
+
+        var origin = NSPoint(x: effectiveAnchor.origin.x, y: effectiveAnchor.origin.y - size.height - 6)
+        if let vf = screen?.visibleFrame {
             if origin.x + size.width > vf.maxX {
-                origin.x = max(vf.minX, vf.maxX - size.width)
+                origin.x = max(vf.minX + 4, vf.maxX - size.width - 4)
+            }
+            if origin.x < vf.minX {
+                origin.x = vf.minX + 4
             }
             if origin.y < vf.minY {
-                origin.y = min(vf.maxY - size.height, anchorRect.maxY + 6)
+                origin.y = min(vf.maxY - size.height - 4, effectiveAnchor.maxY + 6)
+            }
+            if origin.y + size.height > vf.maxY {
+                origin.y = max(vf.minY + 4, vf.maxY - size.height - 4)
             }
         }
+
         setFrame(NSRect(origin: origin, size: size), display: true)
         orderFrontRegardless()
+
+        // Mode Toast (visible with 0 candidates): auto-hide cleanly after 850ms
+        if items.isEmpty {
+            let work = DispatchWorkItem { [weak self] in
+                self?.orderOut(nil)
+            }
+            toastWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
+        }
     }
 }
 
 private final class CandidateContentView: NSView {
+    private var theme = PanelTheme()
     private var preedit: String = ""
     private var badge: String = ""
     private var items: [(String, String, String)] = []
     private var highlighted: Int = 0
+    private var hasPrevPage: Bool = false
+    private var hasNextPage: Bool = false
 
-    private let preFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-    private let candFont = NSFont.systemFont(ofSize: 16.0, weight: .regular)
-    private let commentFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-    private let badgeFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    private var preFont: NSFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    private var candFont: NSFont = NSFont.systemFont(ofSize: 16.0, weight: .regular)
+    private var commentFont: NSFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+    private var badgeFont: NSFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+
+    private var itemHitBoxes: [(NSRect, Int, String)] = []
+    private var prevRect: NSRect? = nil
+    private var nextRect: NSRect? = nil
+
+    var onSelectCandidate: ((Int, String) -> Void)?
+    var onPagePrev: (() -> Void)?
+    var onPageNext: (() -> Void)?
 
     override var isFlipped: Bool { true }
 
-    func update(preedit: String, badge: String, items: [(String, String, String)], highlighted: Int) -> NSSize {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        rebuildFonts()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        rebuildFonts()
+    }
+
+    func setTheme(_ newTheme: PanelTheme) {
+        theme = newTheme
+        rebuildFonts()
+        needsDisplay = true
+    }
+
+    private func rebuildFonts() {
+        let family = theme.fontFamily.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedFamily = (family.isEmpty || family.caseInsensitiveCompare("Microsoft YaHei UI") == .orderedSame)
+            ? "PingFang SC"
+            : family
+
+        candFont = NSFont(name: resolvedFamily, size: theme.fontSize)
+            ?? NSFont(name: "PingFang SC", size: theme.fontSize)
+            ?? NSFont.systemFont(ofSize: theme.fontSize, weight: .regular)
+        preFont = NSFont(name: resolvedFamily + " Medium", size: theme.preeditFontSize)
+            ?? NSFont(name: resolvedFamily, size: theme.preeditFontSize)
+            ?? NSFont.systemFont(ofSize: theme.preeditFontSize, weight: .semibold)
+        let cmtSize = max(10.5, theme.fontSize * 0.72)
+        commentFont = NSFont(name: resolvedFamily, size: cmtSize)
+            ?? NSFont.systemFont(ofSize: cmtSize, weight: .regular)
+        badgeFont = NSFont.systemFont(ofSize: max(10.5, theme.preeditFontSize * 0.85), weight: .semibold)
+    }
+
+    func update(
+        preedit: String,
+        badge: String,
+        items: [(String, String, String)],
+        highlighted: Int,
+        hasPrevPage: Bool,
+        hasNextPage: Bool,
+        maxWidth: CGFloat
+    ) -> NSSize {
         self.preedit = preedit
         self.badge = badge
         self.items = items
         self.highlighted = highlighted
+        self.hasPrevPage = hasPrevPage
+        self.hasNextPage = hasNextPage
 
-        let preW = (preedit as NSString).size(withAttributes: [.font: preFont]).width
-        let badgeW = (badge as NSString).size(withAttributes: [.font: badgeFont]).width + 14
+        let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
+        let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
+        let badgeW = badgeSz.width + 12
+        let headerH = max(20, max(preSz.height, badgeSz.height + 4))
+        let pagerW: CGFloat = (hasPrevPage || hasNextPage) ? 42 : 0
+        let headerRowW = preSz.width + 16 + pagerW + badgeW
+
         var candsW: CGFloat = 0
-        for (i, item) in items.enumerated() {
-            if i > 0 { candsW += 10 }
-            let main = "\(item.0). \(item.1)" as NSString
-            candsW += main.size(withAttributes: [.font: candFont]).width + 14
-            if !item.2.isEmpty {
-                candsW += (item.2 as NSString).size(withAttributes: [.font: commentFont]).width + 6
+        var candsH: CGFloat = 0
+        if theme.isVertical {
+            for (i, item) in items.enumerated() {
+                if i > 0 { candsH += 4 }
+                let mainSz = ("\(item.0). \(item.1)" as NSString).size(withAttributes: [.font: candFont])
+                let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
+                let rowW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
+                let rowH = max(mainSz.height, cmtSz.height) + 8
+                candsW = max(candsW, rowW)
+                candsH += rowH
+            }
+        } else {
+            for (i, item) in items.enumerated() {
+                if i > 0 { candsW += theme.itemGap }
+                let mainSz = ("\(item.0). \(item.1)" as NSString).size(withAttributes: [.font: candFont])
+                let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
+                candsW += mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
+                candsH = max(candsH, max(mainSz.height, cmtSz.height) + 8)
             }
         }
-        let width = ceil(max(180, max(preW + 18 + badgeW, candsW)) + 24)
-        let height: CGFloat = items.isEmpty ? 42 : 76
+
+        let maxContentW = max(240, maxWidth - theme.paddingX * 2)
+        let contentW = min(maxContentW, max(150, max(headerRowW, candsW)))
+        let width = ceil(contentW + theme.paddingX * 2)
+        let sepGap: CGFloat = items.isEmpty ? 0 : 8
+        let height = ceil(theme.paddingY * 2 + headerH + sepGap + candsH)
         needsDisplay = true
         return NSSize(width: width, height: height)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let pr = prevRect, pr.contains(pt) {
+            onPagePrev?()
+            return
+        }
+        if let nr = nextRect, nr.contains(pt) {
+            onPageNext?()
+            return
+        }
+        for (rect, idx, label) in itemHitBoxes {
+            if rect.contains(pt) {
+                onSelectCandidate?(idx, label)
+                return
+            }
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        // Subtle outer border
-        NSColor.separatorColor.setStroke()
-        let borderPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+        // Rounded translucent/opaque card matching configured theme
+        let cardPath = NSBezierPath(roundedRect: bounds, xRadius: theme.cornerRadius, yRadius: theme.cornerRadius)
+        theme.background.setFill()
+        cardPath.fill()
+
+        theme.border.setStroke()
+        let borderPath = NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            xRadius: theme.cornerRadius,
+            yRadius: theme.cornerRadius
+        )
         borderPath.lineWidth = 1
         borderPath.stroke()
 
-        // Preedit
+        NSGraphicsContext.saveGraphicsState()
+        cardPath.addClip()
+
+        let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
+        let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
+        let badgeW = badgeSz.width + 12
+        let headerH = max(20, max(preSz.height, badgeSz.height + 4))
+        let badgeX = bounds.width - theme.paddingX - badgeW
+        let pagerW: CGFloat = (hasPrevPage || hasNextPage) ? 42 : 0
+
+        // Preedit (clipped to avoid overlapping badge)
+        let preMaxW = max(40, badgeX - pagerW - theme.paddingX - 10)
+        let preRect = NSRect(x: theme.paddingX, y: theme.paddingY + 1, width: preMaxW, height: headerH)
+        let prePara = NSMutableParagraphStyle()
+        prePara.lineBreakMode = .byTruncatingMiddle
         (preedit as NSString).draw(
-            at: NSPoint(x: 12, y: 9),
-            withAttributes: [.font: preFont, .foregroundColor: NSColor.controlAccentColor]
+            in: preRect,
+            withAttributes: [
+                .font: preFont,
+                .foregroundColor: theme.preeditText,
+                .paragraphStyle: prePara,
+            ]
         )
 
-        // Mode badge
-        let badgeSize = (badge as NSString).size(withAttributes: [.font: badgeFont])
-        let badgeRect = NSRect(x: bounds.width - 12 - badgeSize.width - 12, y: 8, width: badgeSize.width + 12, height: 20)
-        NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+        // Pager arrows ‹ ›
+        prevRect = nil
+        nextRect = nil
+        if hasPrevPage || hasNextPage {
+            let pRect = NSRect(x: badgeX - 38, y: theme.paddingY, width: 17, height: headerH)
+            let nRect = NSRect(x: badgeX - 20, y: theme.paddingY, width: 17, height: headerH)
+            if hasPrevPage { prevRect = pRect }
+            if hasNextPage { nextRect = nRect }
+            ("‹" as NSString).draw(
+                at: NSPoint(x: pRect.minX + 4, y: pRect.minY + 1),
+                withAttributes: [
+                    .font: badgeFont,
+                    .foregroundColor: hasPrevPage ? theme.preeditText : theme.commentText,
+                ]
+            )
+            ("›" as NSString).draw(
+                at: NSPoint(x: nRect.minX + 4, y: nRect.minY + 1),
+                withAttributes: [
+                    .font: badgeFont,
+                    .foregroundColor: hasNextPage ? theme.preeditText : theme.commentText,
+                ]
+            )
+        }
+
+        // Mode badge pill
+        let badgeRect = NSRect(x: badgeX, y: theme.paddingY, width: badgeW, height: headerH - 1)
+        theme.badgeBg.setFill()
         NSBezierPath(roundedRect: badgeRect, xRadius: 4, yRadius: 4).fill()
         (badge as NSString).draw(
-            at: NSPoint(x: badgeRect.minX + 6, y: badgeRect.minY + 2),
-            withAttributes: [.font: badgeFont, .foregroundColor: NSColor.controlAccentColor]
+            at: NSPoint(x: badgeRect.minX + 6, y: badgeRect.minY + (badgeRect.height - badgeSz.height) / 2),
+            withAttributes: [.font: badgeFont, .foregroundColor: theme.badgeText]
         )
 
-        // Candidates (horizontal)
-        var x: CGFloat = 12
-        let y: CGFloat = 38
+        // Candidates (horizontal or vertical)
+        itemHitBoxes.removeAll(keepingCapacity: true)
+        var curX = theme.paddingX
+        var curY = theme.paddingY + headerH + 8
+        let fullRowW = bounds.width - theme.paddingX * 2
+
         for (idx, item) in items.enumerated() {
             let main = "\(item.0). \(item.1)"
             let mainSz = (main as NSString).size(withAttributes: [.font: candFont])
-            let cmtW = item.2.isEmpty ? 0 : (item.2 as NSString).size(withAttributes: [.font: commentFont]).width + 5
-            let boxW = mainSz.width + cmtW + 14
-            let pill = NSRect(x: x, y: y, width: boxW, height: 28)
+            let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
+            let itemW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
+            let itemH = max(mainSz.height, cmtSz.height) + 8
+            let boxW = theme.isVertical ? fullRowW : itemW
+            let pill = NSRect(x: curX, y: curY, width: boxW, height: itemH)
+            itemHitBoxes.append((pill, idx, item.0))
+
             let isHl = idx == highlighted
             if isHl {
-                NSColor.controlAccentColor.setFill()
-                NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
+                theme.highlightBg.setFill()
+                NSBezierPath(roundedRect: pill, xRadius: theme.itemRadius, yRadius: theme.itemRadius).fill()
             }
-            let fg: NSColor = isHl ? .white : .labelColor
+            let fg = isHl ? theme.highlightText : theme.text
             (main as NSString).draw(
-                at: NSPoint(x: x + 7, y: y + (28 - mainSz.height) / 2),
+                at: NSPoint(x: curX + 7, y: curY + (itemH - mainSz.height) / 2),
                 withAttributes: [.font: candFont, .foregroundColor: fg]
             )
             if !item.2.isEmpty {
-                let cFg: NSColor = isHl ? NSColor.white.withAlphaComponent(0.85) : .secondaryLabelColor
+                let cFg = isHl ? theme.highlightText.withAlphaComponent(0.85) : theme.commentText
                 (item.2 as NSString).draw(
-                    at: NSPoint(x: x + 7 + mainSz.width + 5, y: y + 7),
+                    at: NSPoint(x: curX + 7 + mainSz.width + 5, y: curY + (itemH - cmtSz.height) / 2),
                     withAttributes: [.font: commentFont, .foregroundColor: cFg]
                 )
             }
-            x += boxW + 10
+
+            if theme.isVertical {
+                curY += itemH + 4
+            } else {
+                curX += itemW + theme.itemGap
+            }
         }
+
+        NSGraphicsContext.restoreGraphicsState()
     }
 }

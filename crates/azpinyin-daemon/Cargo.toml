@@ -9,7 +9,7 @@ azpinyin-config = { path = "../azpinyin-config" }
 azpinyin-core = { path = "../azpinyin-core" }
 azpinyin-lm = { path = "../azpinyin-lm" }
 azpinyin-proto = { path = "../azpinyin-proto" }
-azpinyin-ui-win = { path = "../azpinyin-ui-win" }
 
 [target.'cfg(windows)'.dependencies]
+azpinyin-ui-win = { path = "../azpinyin-ui-win" }
 windows.workspace = true

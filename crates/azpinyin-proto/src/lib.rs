@@ -9,6 +9,15 @@ pub const MOD_META: u8 = 1 << 3;
 
 /// Per-user Unix Domain Socket path on macOS / Linux (zero TCP ports).
 pub fn unix_socket_path() -> String {
+    format!("/tmp/azpinyin-{}.sock", safe_unix_user())
+}
+
+/// Per-user lock file path on macOS / Linux to guarantee a single active daemon instance.
+pub fn unix_lock_path() -> String {
+    format!("/tmp/azpinyin-{}.lock", safe_unix_user())
+}
+
+fn safe_unix_user() -> String {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "default".to_string());
@@ -16,7 +25,11 @@ pub fn unix_socket_path() -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    format!("/tmp/azpinyin-{}.sock", if safe_user.is_empty() { "default" } else { &safe_user })
+    if safe_user.is_empty() {
+        "default".to_string()
+    } else {
+        safe_user
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,6 +61,29 @@ pub struct PopupModel {
     pub caret: CaretRect,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeModel {
+    pub id: String,
+    pub layout: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub preedit_font_size: f32,
+    pub corner_radius: f32,
+    pub item_radius: f32,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub item_gap: f32,
+    pub background: String,
+    pub border: String,
+    pub text: String,
+    pub preedit_text: String,
+    pub comment_text: String,
+    pub highlight_bg: String,
+    pub highlight_text: String,
+    pub badge_bg: String,
+    pub badge_text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonRequest {
     FocusChange {
@@ -62,7 +98,7 @@ pub enum DaemonRequest {
         mods: u8,
         pressed: bool,
     },
-    /// Authoritative key event called during TSF `OnKeyDown` / `OnKeyUp`.
+    /// Authoritative key event called during TSF `OnKeyDown` / `OnKeyUp` or macOS IMKit `handle`.
     KeyEvent {
         vkey: u16,
         ch: Option<char>,
@@ -74,11 +110,15 @@ pub enum DaemonRequest {
     /// Preceding text immediately before the caret (up to ~12 chars) for true contextual N-gram/reranker disambiguation.
     SetContext(String),
     GetPopup,
+    GetTheme,
+    SetThemePreset(String),
+    ToggleLanguage,
+    TogglePunctuation,
     ReloadConfig,
     Ping,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DaemonResponse {
     TestResult {
         eat: bool,
@@ -89,6 +129,7 @@ pub enum DaemonResponse {
         commit_text: Option<String>,
     },
     Popup(PopupModel),
+    Theme(ThemeModel),
     Ack,
 }
 
@@ -131,6 +172,10 @@ impl DaemonRequest {
             Self::UpdateCaret(c) => format!("CARET\t{},{},{},{}\n", c.x, c.y, c.width, c.height),
             Self::SetContext(ctx) => format!("CTX\t{}\n", wire_esc(ctx)),
             Self::GetPopup => "GETPOPUP\n".to_string(),
+            Self::GetTheme => "GETTHEME\n".to_string(),
+            Self::SetThemePreset(id) => format!("SETTHEME\t{}\n", wire_esc(id)),
+            Self::ToggleLanguage => "TOGGLE_LANG\n".to_string(),
+            Self::TogglePunctuation => "TOGGLE_PUNCT\n".to_string(),
             Self::ReloadConfig => "RELOAD\n".to_string(),
             Self::Ping => "PING\n".to_string(),
         }
@@ -176,6 +221,10 @@ impl DaemonRequest {
             "CARET" if parts.len() >= 2 => Some(Self::UpdateCaret(parse_caret(parts[1])?)),
             "CTX" if parts.len() >= 2 => Some(Self::SetContext(wire_unesc(parts[1]))),
             "GETPOPUP" => Some(Self::GetPopup),
+            "GETTHEME" => Some(Self::GetTheme),
+            "SETTHEME" if parts.len() >= 2 => Some(Self::SetThemePreset(wire_unesc(parts[1]))),
+            "TOGGLE_LANG" => Some(Self::ToggleLanguage),
+            "TOGGLE_PUNCT" => Some(Self::TogglePunctuation),
             "RELOAD" => Some(Self::ReloadConfig),
             "PING" => Some(Self::Ping),
             _ => None,
@@ -199,6 +248,7 @@ impl DaemonResponse {
                 commit_text.as_deref().map(wire_esc).unwrap_or_default()
             ),
             Self::Popup(model) => model.encode_line(),
+            Self::Theme(theme) => theme.encode_line(),
             Self::Ack => "ACK\n".to_string(),
         }
     }
@@ -207,6 +257,9 @@ impl DaemonResponse {
         let line = line.trim_end_matches(&['\r', '\n'][..]);
         if line.starts_with("POPUP\t") {
             return PopupModel::decode_line(line).map(Self::Popup);
+        }
+        if line.starts_with("THEME\t") {
+            return ThemeModel::decode_line(line).map(Self::Theme);
         }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.first().copied()? {
@@ -317,6 +370,62 @@ impl PopupModel {
             has_prev_page,
             has_next_page,
             caret,
+        })
+    }
+}
+
+impl ThemeModel {
+    pub fn encode_line(&self) -> String {
+        format!(
+            "THEME\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            wire_esc(&self.id),
+            wire_esc(&self.layout),
+            wire_esc(&self.font_family),
+            self.font_size,
+            self.preedit_font_size,
+            self.corner_radius,
+            self.item_radius,
+            self.padding_x,
+            self.padding_y,
+            self.item_gap,
+            wire_esc(&self.background),
+            wire_esc(&self.border),
+            wire_esc(&self.text),
+            wire_esc(&self.preedit_text),
+            wire_esc(&self.comment_text),
+            wire_esc(&self.highlight_bg),
+            wire_esc(&self.highlight_text),
+            wire_esc(&self.badge_bg),
+            wire_esc(&self.badge_text),
+        )
+    }
+
+    pub fn decode_line(line: &str) -> Option<Self> {
+        let line = line.trim_end_matches(&['\r', '\n'][..]);
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 20 || parts[0] != "THEME" {
+            return None;
+        }
+        Some(Self {
+            id: wire_unesc(parts[1]),
+            layout: wire_unesc(parts[2]),
+            font_family: wire_unesc(parts[3]),
+            font_size: parts[4].parse().ok()?,
+            preedit_font_size: parts[5].parse().ok()?,
+            corner_radius: parts[6].parse().ok()?,
+            item_radius: parts[7].parse().ok()?,
+            padding_x: parts[8].parse().ok()?,
+            padding_y: parts[9].parse().ok()?,
+            item_gap: parts[10].parse().ok()?,
+            background: wire_unesc(parts[11]),
+            border: wire_unesc(parts[12]),
+            text: wire_unesc(parts[13]),
+            preedit_text: wire_unesc(parts[14]),
+            comment_text: wire_unesc(parts[15]),
+            highlight_bg: wire_unesc(parts[16]),
+            highlight_text: wire_unesc(parts[17]),
+            badge_bg: wire_unesc(parts[18]),
+            badge_text: wire_unesc(parts[19]),
         })
     }
 }
@@ -451,6 +560,10 @@ mod tests {
                 width: 1,
                 height: 18,
             }),
+            DaemonRequest::GetTheme,
+            DaemonRequest::SetThemePreset("tokyo_night".to_string()),
+            DaemonRequest::ToggleLanguage,
+            DaemonRequest::TogglePunctuation,
             DaemonRequest::ReloadConfig,
             DaemonRequest::Ping,
         ];
@@ -467,6 +580,27 @@ mod tests {
                 preedit: "wo'men".to_string(),
                 commit_text: Some("我们".to_string()),
             },
+            DaemonResponse::Theme(ThemeModel {
+                id: "fluent_dark".to_string(),
+                layout: "horizontal".to_string(),
+                font_family: "PingFang SC".to_string(),
+                font_size: 16.0,
+                preedit_font_size: 13.5,
+                corner_radius: 10.0,
+                item_radius: 6.0,
+                padding_x: 12.0,
+                padding_y: 9.0,
+                item_gap: 10.0,
+                background: "#1C1E24F5".to_string(),
+                border: "#424856DC".to_string(),
+                text: "#ECF0F8".to_string(),
+                preedit_text: "#8AB4F8".to_string(),
+                comment_text: "#8E96A8".to_string(),
+                highlight_bg: "#3472E8".to_string(),
+                highlight_text: "#FFFFFF".to_string(),
+                badge_bg: "#2E3440".to_string(),
+                badge_text: "#AECBFA".to_string(),
+            }),
             DaemonResponse::Ack,
         ];
         for r in resps {

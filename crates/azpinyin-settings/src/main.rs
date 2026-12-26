@@ -14,12 +14,16 @@ const INDEX_HTML: &str = include_str!("ui.html");
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut config_path = resolve_config_path();
+    let mut bridge_mode = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--config" if i + 1 < args.len() => {
                 i += 1;
                 config_path = PathBuf::from(&args[i]);
+            }
+            "--bridge" => {
+                bridge_mode = true;
             }
             "--reset" => {
                 let cfg = AppConfig::default();
@@ -31,6 +35,11 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if bridge_mode {
+        run_stdio_bridge(&config_path);
+        return;
     }
 
     #[cfg(windows)]
@@ -48,6 +57,58 @@ fn main() {
     }
 }
 
+/// Persistent line-oriented stdio bridge used by the native macOS WKWebView settings app.
+/// Newlines/CR/backslashes inside payloads (e.g. `SAVE:<toml>` or `IMPORT_USER_DICT:<tsv>`)
+/// are escaped as `\n`, `\r`, `\\` on the wire.
+fn run_stdio_bridge(config_path: &Path) {
+    use std::io::{self, BufRead, Write};
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let req = bridge_unesc(&line);
+        let reply = handle_bridge_message(&req, config_path);
+        if writeln!(stdout, "{}", bridge_esc(&reply)).is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn bridge_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn bridge_unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn resolve_config_path() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
         let lower = exe.to_string_lossy().to_ascii_lowercase();
@@ -56,6 +117,20 @@ fn resolve_config_path() -> PathBuf {
                 let dir = PathBuf::from(appdata).join("azpinyin");
                 let _ = std::fs::create_dir_all(&dir);
                 return dir.join("config.toml");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let s = exe.to_string_lossy();
+            if !s.contains("/target/debug/") && !s.contains("/target/release/") {
+                if let Ok(home) = env::var("HOME") {
+                    let dir = PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("azpinyin");
+                    let _ = std::fs::create_dir_all(&dir);
+                    return dir.join("config.toml");
+                }
             }
         }
     }
@@ -650,5 +725,13 @@ mod tests {
         assert!(load2.contains("\"page_size\":7"));
 
         let _ = std::fs::remove_file(&tmp_cfg);
+    }
+
+    #[test]
+    fn bridge_escape_roundtrip_preserves_multiline_toml() {
+        let sample = "SAVE:[general]\nstate_scope = \"per_window\"\r\npath = \"C:\\\\a\\\\b\"\n";
+        let wire = bridge_esc(sample);
+        assert!(!wire.contains('\n') && !wire.contains('\r'));
+        assert_eq!(bridge_unesc(&wire), sample);
     }
 }

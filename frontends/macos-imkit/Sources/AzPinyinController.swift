@@ -1,14 +1,20 @@
 import Cocoa
+import Darwin
 import InputMethodKit
 
-/// Persistent Unix Domain Socket client talking to `azpinyin-daemon` (/tmp/azpinyin-<user>.sock).
-/// Zero TCP ports, auto-reconnects cleanly, fails open if daemon is restarting.
+/// Hardened persistent Unix Domain Socket client talking to `azpinyin-daemon` (/tmp/azpinyin-<user>.sock).
+/// - Sets SO_NOSIGPIPE + 150ms send/recv timeouts so daemon restarts never crash or stall host apps.
+/// - Buffered reads instead of 1-byte syscalls.
+/// - Fails open immediately if daemon is offline.
 final class UnixIpcClient {
     private var fd: Int32 = -1
+    private var readBuf: [UInt8] = []
     private let socketPath: String
 
     init() {
-        let user = ProcessInfo.processInfo.environment["USER"] ?? "default"
+        let user = ProcessInfo.processInfo.environment["USER"]
+            ?? ProcessInfo.processInfo.environment["LOGNAME"]
+            ?? "default"
         let safe = user.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
         self.socketPath = "/tmp/azpinyin-\(safe.isEmpty ? "default" : safe).sock"
     }
@@ -22,12 +28,22 @@ final class UnixIpcClient {
             close(fd)
             fd = -1
         }
+        readBuf.removeAll(keepingCapacity: true)
     }
 
     private func ensureConnected() -> Bool {
         if fd >= 0 { return true }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { return false }
+
+        // Prevent SIGPIPE from killing the IMKit process if daemon restarts mid-write
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        // Bounded timeouts guarantee host apps can never hang
+        var tv = timeval(tv_sec: 0, tv_usec: 150_000)
+        _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -53,34 +69,59 @@ final class UnixIpcClient {
             return false
         }
         fd = s
+        readBuf.removeAll(keepingCapacity: true)
         return true
     }
 
+    private func writeAll(_ bytes: [UInt8]) -> Bool {
+        var offset = 0
+        return bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while offset < bytes.count {
+                let n = write(fd, base.advanced(by: offset), bytes.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private func readLine() -> String? {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            if let nlIdx = readBuf.firstIndex(of: 0x0A) {
+                let lineBytes = Array(readBuf[...nlIdx])
+                readBuf.removeFirst(nlIdx + 1)
+                return String(decoding: lineBytes, as: UTF8.self)
+            }
+            let n = read(fd, &chunk, chunk.count)
+            if n > 0 {
+                readBuf.append(contentsOf: chunk[0..<n])
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+    }
+
     func sendLine(_ line: String) -> String? {
+        let data = Array(line.utf8)
         for _ in 0..<2 {
             guard ensureConnected() else { return nil }
-            let data = Array(line.utf8)
-            let written = data.withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return write(fd, base, data.count)
-            }
-            if written != data.count {
+            if !writeAll(data) {
                 disconnect()
                 continue
             }
-            var out = [UInt8]()
-            var byte: UInt8 = 0
-            while true {
-                let n = read(fd, &byte, 1)
-                if n <= 0 {
-                    disconnect()
-                    break
-                }
-                out.append(byte)
-                if byte == 0x0A { // '\n'
-                    return String(decoding: out, as: UTF8.self)
-                }
+            if let resp = readLine() {
+                return resp
             }
+            disconnect()
         }
         return nil
     }
@@ -90,64 +131,285 @@ final class UnixIpcClient {
 @objc(AzPinyinController)
 final class AzPinyinController: IMKInputController {
     private let ipc = UnixIpcClient()
-    private static let panel = CandidatePanel()
-    private var shiftTapArmed: UInt16? = nil
+    private static let panel: CandidatePanel = {
+        let p = CandidatePanel()
+        p.onSelectCandidate = { _, label in
+            AzPinyinController.activeController?.handlePanelSelect(label: label)
+        }
+        p.onPagePrev = {
+            AzPinyinController.activeController?.handlePanelPage(vkey: 0x21)
+        }
+        p.onPageNext = {
+            AzPinyinController.activeController?.handlePanelPage(vkey: 0x22)
+        }
+        return p
+    }()
+
+    private static weak var activeController: AzPinyinController?
+    private weak var currentClient: AnyObject?
+
+    private var isComposingLocally = false
+    private var currentPreedit = ""
+    private var tapModifierArmed: UInt16? = nil
+    private var tapModifierTime: TimeInterval = 0
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        Self.activeController = self
+        currentClient = sender as AnyObject
+        isComposingLocally = false
+        currentPreedit = ""
+        tapModifierArmed = nil
+
         guard let client = sender as? IMKTextInput else { return }
-        let appId = client.bundleIdentifier() ?? "unknown"
-        let winId = UInt64(bitPattern: Int64(ObjectIdentifier(sender as AnyObject).hashValue))
+        let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
+        let winId = computeStableWindowId(client: client, appId: appId)
         _ = ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n")
+        syncThemeFromDaemon()
     }
 
     override func deactivateServer(_ sender: Any!) {
+        if isComposingLocally, let client = (sender as? IMKTextInput) ?? (currentClient as? IMKTextInput) {
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+        }
+        isComposingLocally = false
+        currentPreedit = ""
+        tapModifierArmed = nil
         _ = ipc.sendLine("BLUR\n")
         Self.panel.hidePanel()
         super.deactivateServer(sender)
     }
 
+    override func commitComposition(_ sender: Any!) {
+        guard isComposingLocally else { return }
+        let client = (sender as? IMKTextInput) ?? (currentClient as? IMKTextInput)
+        if let client = client {
+            let committed = dispatchKey(vkey: 0x0D, ch: "\r", mods: 0, pressed: true, client: client)
+            if !committed && !currentPreedit.isEmpty {
+                client.insertText(currentPreedit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                _ = ipc.sendLine("BLUR\n")
+            }
+        } else {
+            _ = ipc.sendLine("BLUR\n")
+        }
+        isComposingLocally = false
+        currentPreedit = ""
+        Self.panel.hidePanel()
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event, let client = sender as? IMKTextInput else { return false }
+        Self.activeController = self
+        currentClient = sender as AnyObject
 
-        // Detect solo Shift tap cleanly via flagsChanged without breaking Shift+Click/Shift+A
+        // Detect solo Shift or Ctrl tap cleanly via flagsChanged:
+        // - Ignores CapsLock / NumPad / Fn flags so tap works even with CapsLock on
+        // - Guards against Shift+MouseClick/Drag and long holds (> 0.45s)
         if event.type == .flagsChanged {
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if event.keyCode == 56 || event.keyCode == 60 { // LeftShift / RightShift
-                if flags == .shift {
-                    shiftTapArmed = event.keyCode == 60 ? 0xA1 : 0xA0
-                } else if flags.isEmpty, let vk = shiftTapArmed {
-                    shiftTapArmed = nil
-                    return dispatchKey(vkey: vk, ch: nil, mods: 0, pressed: false, client: client)
+            let activeMods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            let mouseDown = NSEvent.pressedMouseButtons != 0
+            switch event.keyCode {
+            case 56, 60: // LeftShift / RightShift
+                if activeMods == .shift && !mouseDown {
+                    if tapModifierArmed == nil {
+                        tapModifierArmed = event.keyCode == 60 ? 0xA1 : 0xA0
+                        tapModifierTime = ProcessInfo.processInfo.systemUptime
+                    }
+                } else if activeMods.isEmpty, let vk = tapModifierArmed {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - tapModifierTime
+                    tapModifierArmed = nil
+                    if !mouseDown && elapsed < 0.45 {
+                        _ = dispatchKey(vkey: vk, ch: nil, mods: 0, pressed: false, client: client)
+                    }
                 } else {
-                    shiftTapArmed = nil
+                    tapModifierArmed = nil
                 }
-            } else {
-                shiftTapArmed = nil
+            case 59, 62: // LeftControl / RightControl
+                if activeMods == .control && !mouseDown {
+                    if tapModifierArmed == nil {
+                        tapModifierArmed = event.keyCode == 62 ? 0xA3 : 0xA2
+                        tapModifierTime = ProcessInfo.processInfo.systemUptime
+                    }
+                } else if activeMods.isEmpty, let vk = tapModifierArmed {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - tapModifierTime
+                    tapModifierArmed = nil
+                    if !mouseDown && elapsed < 0.45 {
+                        _ = dispatchKey(vkey: vk, ch: nil, mods: 0, pressed: false, client: client)
+                    }
+                } else {
+                    tapModifierArmed = nil
+                }
+            default:
+                tapModifierArmed = nil
             }
             return false
         }
 
         guard event.type == .keyDown else { return false }
-        shiftTapArmed = nil
+        tapModifierArmed = nil
 
         let mods = encodeModifiers(event.modifierFlags)
-        let vkey = mapMacKeyCodeToVk(event.keyCode, chars: event.charactersIgnoringModifiers)
-        let ch = event.characters?.first
+        // MacBook ergonomics: Ctrl+Backspace while composing maps to Forward Delete (0x2E) for DeleteUserCandidate
+        let vkey: UInt16
+        if isComposingLocally && event.keyCode == 51 && mods == 1 {
+            vkey = 0x2E
+        } else {
+            vkey = mapMacKeyCodeToVk(event.keyCode, chars: event.charactersIgnoringModifiers)
+        }
+        let ch = resolveEventChar(event, mods: mods)
+
+        // Feed real surrounding text before caret to daemon when starting a new composition
+        if !isComposingLocally && mods == 0 && (0x41...0x5A).contains(vkey) {
+            if let ctx = extractPrecedingContext(client: client), !ctx.isEmpty {
+                _ = ipc.sendLine("CTX\t\(wireEsc(ctx))\n")
+            }
+        }
+
         return dispatchKey(vkey: vkey, ch: ch, mods: mods, pressed: true, client: client)
     }
 
+    // MARK: - Native Menu Bar Menu
+
+    override func menu() -> NSMenu! {
+        let m = NSMenu(title: "azpinyin")
+        let (langBadge, punctBadge) = queryCurrentBadges()
+        let activeThemeId = queryCurrentThemeId()
+
+        let langLabel = langBadge == "英" ? "切换到中文（当前：英文）" : "切换到英文（当前：中文）"
+        let langItem = NSMenuItem(title: langLabel, action: #selector(menuToggleLanguage(_:)), keyEquivalent: "")
+        langItem.target = self
+        m.addItem(langItem)
+
+        let punctLabel = punctBadge == "中标" ? "切换到英文标点（当前：中文标点）" : "切换到中文标点（当前：英文标点）"
+        let punctItem = NSMenuItem(title: punctLabel, action: #selector(menuTogglePunctuation(_:)), keyEquivalent: "")
+        punctItem.target = self
+        m.addItem(punctItem)
+
+        m.addItem(.separator())
+
+        let themeMenuItem = NSMenuItem(title: "候选框主题", action: nil, keyEquivalent: "")
+        let themeSub = NSMenu(title: "候选框主题")
+        let presets: [(String, String)] = [
+            ("fluent_dark", "Fluent Dark"),
+            ("fluent_light", "Fluent Light"),
+            ("tokyo_night", "Tokyo Night"),
+            ("catppuccin_latte", "Catppuccin Latte"),
+        ]
+        for (id, title) in presets {
+            let item = NSMenuItem(title: title, action: #selector(menuSelectTheme(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = id
+            item.state = (id == activeThemeId) ? .on : .off
+            themeSub.addItem(item)
+        }
+        themeMenuItem.submenu = themeSub
+        m.addItem(themeMenuItem)
+
+        m.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "打开设置中心…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
+        settingsItem.target = self
+        m.addItem(settingsItem)
+
+        let reloadItem = NSMenuItem(title: "重新加载配置", action: #selector(menuReloadConfig(_:)), keyEquivalent: "")
+        reloadItem.target = self
+        m.addItem(reloadItem)
+
+        return m
+    }
+
+    @objc private func menuToggleLanguage(_ sender: Any?) {
+        _ = ipc.sendLine("TOGGLE_LANG\n")
+        if isComposingLocally, let client = currentClient as? IMKTextInput {
+            client.setMarkedText("", selectionRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            isComposingLocally = false
+            currentPreedit = ""
+        }
+        showPendingPopupIfAny()
+    }
+
+    @objc private func menuTogglePunctuation(_ sender: Any?) {
+        _ = ipc.sendLine("TOGGLE_PUNCT\n")
+        showPendingPopupIfAny()
+    }
+
+    @objc private func menuSelectTheme(_ sender: NSMenuItem) {
+        guard let presetId = sender.representedObject as? String else { return }
+        _ = ipc.sendLine("SETTHEME\t\(wireEsc(presetId))\n")
+        syncThemeFromDaemon()
+    }
+
+    @objc private func menuReloadConfig(_ sender: Any?) {
+        _ = ipc.sendLine("RELOAD\n")
+        syncThemeFromDaemon()
+    }
+
+    @objc private func menuOpenSettings(_ sender: Any?) {
+        let helperInBundle = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/AzPinyinSettings.app")
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let fallbackApp = home
+            .appendingPathComponent("Library/Application Support/azpinyin/AzPinyinSettings.app")
+        let targetUrl = FileManager.default.fileExists(atPath: helperInBundle.path) ? helperInBundle : fallbackApp
+
+        if FileManager.default.fileExists(atPath: targetUrl.path) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: targetUrl, configuration: cfg, completionHandler: nil)
+        } else {
+            // Fallback: open config.toml in default editor if settings app isn't bundled yet
+            let cfgFile = home.appendingPathComponent("Library/Application Support/azpinyin/config.toml")
+            NSWorkspace.shared.open(cfgFile)
+        }
+    }
+
+    // MARK: - In-Process Zero-Permission Mouse Click Handling
+
+    private func handlePanelSelect(label: String) {
+        guard let client = currentClient as? IMKTextInput, let ch = label.first else { return }
+        let vkey: UInt16
+        if let scalar = label.uppercased().unicodeScalars.first, scalar.isASCII {
+            vkey = UInt16(scalar.value)
+        } else {
+            vkey = 0
+        }
+        _ = dispatchKey(vkey: vkey, ch: ch, mods: 0, pressed: true, client: client)
+    }
+
+    private func handlePanelPage(vkey: UInt16) {
+        guard let client = currentClient as? IMKTextInput else { return }
+        _ = dispatchKey(vkey: vkey, ch: nil, mods: 0, pressed: true, client: client)
+    }
+
+    // MARK: - Core Dispatch & Caret / Context Helpers
+
     private func dispatchKey(vkey: UInt16, ch: Character?, mods: UInt8, pressed: Bool, client: IMKTextInput) -> Bool {
-        var lineRect = NSRect.zero
-        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-        let cx = Int(lineRect.origin.x)
-        let cy = Int(lineRect.origin.y)
-        let cw = max(1, Int(lineRect.size.width))
-        let chH = max(18, Int(lineRect.size.height))
+        let anchorRect = queryAnchorRect(client: client)
+        let cx = Int(anchorRect.origin.x)
+        let cy = Int(anchorRect.origin.y)
+        let cw = max(1, Int(anchorRect.size.width))
+        let chH = max(18, Int(anchorRect.size.height))
         let cp = ch?.unicodeScalars.first?.value ?? 0
 
         let cmd = "KEY\t\(vkey)\t\(cp)\t\(mods)\t\(pressed ? 1 : 0)\t\(cx),\(cy),\(cw),\(chH)\n"
-        guard let resp = ipc.sendLine(cmd) else { return false }
+        guard let resp = ipc.sendLine(cmd) else {
+            // Daemon offline: fail open cleanly without leaving ghost markedText
+            if isComposingLocally {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+                isComposingLocally = false
+                currentPreedit = ""
+                Self.panel.hidePanel()
+            }
+            return false
+        }
         let parts = resp.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
         guard parts.count >= 5, parts[0] == "KEYRES" else { return false }
 
@@ -160,6 +422,8 @@ final class AzPinyinController: IMKInputController {
             client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
         }
         if !preedit.isEmpty {
+            isComposingLocally = true
+            currentPreedit = preedit
             let attr = NSAttributedString(
                 string: preedit,
                 attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
@@ -170,17 +434,98 @@ final class AzPinyinController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
             if let popupLine = ipc.sendLine("GETPOPUP\n") {
-                Self.panel.updateFromWireLine(popupLine, anchorRect: lineRect)
+                Self.panel.updateFromWireLine(popupLine, anchorRect: anchorRect)
             }
         } else {
-            client.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-            )
-            Self.panel.hidePanel()
+            // If `insertText` committed, IMKit already replaced/cleared the active marked text.
+            // Only call `setMarkedText("")` when cancelling/backspacing composition to empty (never on idle keys!).
+            if isComposingLocally {
+                if !hasCommit {
+                    client.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                    )
+                }
+                isComposingLocally = false
+                currentPreedit = ""
+            }
+            if handled {
+                if let popupLine = ipc.sendLine("GETPOPUP\n") {
+                    Self.panel.updateFromWireLine(popupLine, anchorRect: anchorRect)
+                } else {
+                    Self.panel.hidePanel()
+                }
+            }
         }
         return handled
+    }
+
+    private func showPendingPopupIfAny() {
+        let anchorRect: NSRect
+        if let client = currentClient as? IMKTextInput {
+            anchorRect = queryAnchorRect(client: client)
+        } else {
+            let pt = NSEvent.mouseLocation
+            anchorRect = NSRect(x: pt.x, y: pt.y, width: 2, height: 22)
+        }
+        if let popupLine = ipc.sendLine("GETPOPUP\n") {
+            Self.panel.updateFromWireLine(popupLine, anchorRect: anchorRect)
+        }
+    }
+
+    private func syncThemeFromDaemon() {
+        if let line = ipc.sendLine("GETTHEME\n") {
+            Self.panel.applyThemeWireLine(line)
+        }
+    }
+
+    private func queryCurrentBadges() -> (String, String) {
+        guard let line = ipc.sendLine("GETPOPUP\n") else { return ("中", "En") }
+        let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
+        guard parts.count >= 5, parts[0] == "POPUP" else { return ("中", "En") }
+        return (wireUnesc(String(parts[3])), wireUnesc(String(parts[4])))
+    }
+
+    private func queryCurrentThemeId() -> String {
+        guard let line = ipc.sendLine("GETTHEME\n") else { return "fluent_dark" }
+        let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts[0] == "THEME" else { return "fluent_dark" }
+        return wireUnesc(String(parts[1]))
+    }
+
+    private func queryAnchorRect(client: IMKTextInput) -> NSRect {
+        var lineRect = NSRect.zero
+        _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+        if lineRect.origin.x == 0 && lineRect.origin.y == 0 && lineRect.size.width == 0 && lineRect.size.height == 0 {
+            let mouse = NSEvent.mouseLocation
+            return NSRect(x: mouse.x, y: mouse.y, width: 2, height: 22)
+        }
+        return lineRect
+    }
+
+    private func extractPrecedingContext(client: IMKTextInput) -> String? {
+        let sel = client.selectedRange()
+        guard sel.location != NSNotFound, sel.location > 0 else { return nil }
+        let lookback = min(12, sel.location)
+        let range = NSRange(location: sel.location - lookback, length: lookback)
+        guard let raw = client.attributedSubstring(from: range)?.string, !raw.isEmpty else {
+            return nil
+        }
+        let breakers = CharacterSet(charactersIn: "\r\n\t。！？，；：.!?,;:")
+        let tail = raw.components(separatedBy: breakers).last?.trimmingCharacters(in: .whitespaces) ?? ""
+        guard !tail.isEmpty else { return nil }
+        return String(tail.suffix(10))
+    }
+
+    private func computeStableWindowId(client: IMKTextInput, appId: String) -> UInt64 {
+        let rawKey: String
+        if let unique = client.uniqueClientIdentifierString(), !unique.isEmpty {
+            rawKey = "\(appId)::\(unique)"
+        } else {
+            rawKey = "\(appId)#\(client.windowLevel())"
+        }
+        return fnv1a64(rawKey)
     }
 
     private func encodeModifiers(_ flags: NSEvent.ModifierFlags) -> UInt8 {
@@ -192,11 +537,29 @@ final class AzPinyinController: IMKInputController {
         return m
     }
 
+    private func resolveEventChar(_ event: NSEvent, mods: UInt8) -> Character? {
+        // When Control is held, macOS reports ASCII control characters (0x00..0x1F) in `event.characters`;
+        // fall back to `charactersIgnoringModifiers` so shortcuts like Ctrl+. and Ctrl+; preserve the key char.
+        if (mods & 1) != 0 {
+            if let ch = event.charactersIgnoringModifiers?.first {
+                return ch
+            }
+        }
+        if let ch = event.characters?.first {
+            if let scalar = ch.unicodeScalars.first, scalar.value < 0x20,
+               let fallback = event.charactersIgnoringModifiers?.first {
+                return fallback
+            }
+            return ch
+        }
+        return event.charactersIgnoringModifiers?.first
+    }
+
     private func mapMacKeyCodeToVk(_ keyCode: UInt16, chars: String?) -> UInt16 {
         switch keyCode {
         case 51: return 0x08 // Backspace
         case 48: return 0x09 // Tab
-        case 36, 76: return 0x0D // Enter
+        case 36, 76: return 0x0D // Return / Numpad Enter
         case 53: return 0x1B // Escape
         case 49: return 0x20 // Space
         case 116: return 0x21 // PageUp
@@ -210,6 +573,8 @@ final class AzPinyinController: IMKInputController {
         case 47: return 0xBE // Period
         case 27: return 0xBD // Minus
         case 24: return 0xBB // Equal
+        case 33: return 0xDB // LeftBracket '['
+        case 30: return 0xDD // RightBracket ']'
         default:
             if let scalar = chars?.uppercased().unicodeScalars.first, scalar.isASCII {
                 return UInt16(scalar.value)
@@ -217,6 +582,15 @@ final class AzPinyinController: IMKInputController {
             return 0
         }
     }
+}
+
+private func fnv1a64(_ s: String) -> UInt64 {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for b in s.utf8 {
+        hash ^= UInt64(b)
+        hash = hash &* 0x100000001b3
+    }
+    return hash
 }
 
 func wireEsc(_ s: String) -> String {
@@ -249,10 +623,13 @@ func wireUnesc(_ s: String) -> String {
 
 @main
 enum AzPinyinApp {
+    /// Strong static retention is mandatory: under `-O`, a local `IMKServer` gets ARC-deallocated immediately!
+    private static var server: IMKServer?
+
     static func main() {
+        signal(SIGPIPE, SIG_IGN)
         let bundleId = Bundle.main.bundleIdentifier ?? "dev.azpinyin.inputmethod.AzPinyin"
-        let server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
-        _ = server
+        Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
         NSApplication.shared.run()
     }
 }

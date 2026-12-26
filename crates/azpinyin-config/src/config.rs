@@ -76,6 +76,10 @@ impl Default for AppConfig {
             "alacritty.exe",
             "com.googlecode.iterm2",
             "com.apple.terminal",
+            "com.mitchellh.ghostty",
+            "net.kovidgoyal.kitty",
+            "com.github.wez.wezterm",
+            "dev.warp.warp-stable",
             "dev.zed.zed",
             "com.microsoft.vscode",
         ] {
@@ -103,7 +107,7 @@ impl Default for AppConfig {
             fuzzy: FuzzyConfig::none(),
             key_toggle_punctuation: "Ctrl+.".to_string(),
             toggle_lang_ctrl_space: true,
-            toggle_lang_shift: false,
+            toggle_lang_shift: cfg!(target_os = "macos"),
             toggle_lang_ctrl: false,
             toggle_fullwidth_shift_space: false,
             page_comma_period: true,
@@ -113,7 +117,11 @@ impl Default for AppConfig {
             key_delete_candidate: "Ctrl+Delete".to_string(),
             theme_preset: "fluent_dark".to_string(),
             layout: CandidateLayout::Horizontal,
-            font_family: "Microsoft YaHei UI".to_string(),
+            font_family: if cfg!(target_os = "macos") {
+                "PingFang SC".to_string()
+            } else {
+                "Microsoft YaHei UI".to_string()
+            },
             font_size: 16.0,
             corner_radius: 10.0,
             custom_background: None,

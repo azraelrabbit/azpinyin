@@ -100,6 +100,14 @@ pub struct Theme {
     pub badge_text: ColorRgba,
 }
 
+fn default_ui_font() -> String {
+    if cfg!(target_os = "macos") {
+        "PingFang SC".to_string()
+    } else {
+        "Microsoft YaHei UI".to_string()
+    }
+}
+
 impl Theme {
     pub fn preset(id: &str) -> Self {
         match id.trim().to_ascii_lowercase().as_str() {
@@ -124,7 +132,7 @@ impl Theme {
             id: "fluent_dark".to_string(),
             name: "Fluent Dark".to_string(),
             layout: CandidateLayout::Horizontal,
-            font_family: "Microsoft YaHei UI".to_string(),
+            font_family: default_ui_font(),
             font_size: 16.0,
             preedit_font_size: 13.5,
             corner_radius: 10.0,
@@ -149,7 +157,7 @@ impl Theme {
             id: "fluent_light".to_string(),
             name: "Fluent Light".to_string(),
             layout: CandidateLayout::Horizontal,
-            font_family: "Microsoft YaHei UI".to_string(),
+            font_family: default_ui_font(),
             font_size: 16.0,
             preedit_font_size: 13.5,
             corner_radius: 10.0,
@@ -174,7 +182,7 @@ impl Theme {
             id: "tokyo_night".to_string(),
             name: "Tokyo Night".to_string(),
             layout: CandidateLayout::Horizontal,
-            font_family: "Microsoft YaHei UI".to_string(),
+            font_family: default_ui_font(),
             font_size: 16.0,
             preedit_font_size: 13.5,
             corner_radius: 10.0,
@@ -199,7 +207,7 @@ impl Theme {
             id: "catppuccin_latte".to_string(),
             name: "Catppuccin Latte".to_string(),
             layout: CandidateLayout::Horizontal,
-            font_family: "Microsoft YaHei UI".to_string(),
+            font_family: default_ui_font(),
             font_size: 16.0,
             preedit_font_size: 13.5,
             corner_radius: 10.0,

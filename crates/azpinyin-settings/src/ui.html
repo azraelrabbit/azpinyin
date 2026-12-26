@@ -403,6 +403,8 @@ function showToast(msg, ok = true) {
 function postNative(msg) {
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.postMessage(msg);
+  } else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.azpinyin) {
+    window.webkit.messageHandlers.azpinyin.postMessage(msg);
   }
 }
 
@@ -822,32 +824,36 @@ document.getElementById("clearHistoryBtn").onclick = () => {
 document.getElementById("saveBtn").onclick = () => postNative("SAVE:" + collectToToml());
 document.getElementById("resetBtn").onclick = () => postNative("RESET");
 
+window.__azpinyinReceive = function(data) {
+  const raw = String(data || "");
+  if (raw.startsWith("CONFIG:")) {
+    state = JSON.parse(raw.slice(7));
+    hydrateUI();
+    postNative("LIST_USER_DICT");
+  } else if (raw.startsWith("USERDICT:")) {
+    userDictData = JSON.parse(raw.slice(9));
+    renderUserDictTable();
+  } else if (raw.startsWith("SAVED:")) {
+    const notified = raw[6] === "1";
+    state = JSON.parse(raw.slice(8));
+    hydrateUI();
+    showToast(notified ? "配置已保存，并已热应用到后台引擎！" : "配置已保存到 config.toml");
+  } else if (raw.startsWith("RESET:")) {
+    state = JSON.parse(raw.slice(8));
+    hydrateUI();
+    showToast("已还原默认设置");
+  } else if (raw.startsWith("INFO:")) {
+    showToast(raw.slice(5), true);
+    postNative("LIST_USER_DICT");
+  } else if (raw.startsWith("ERROR:")) {
+    showToast("操作失败: " + raw.slice(6), false);
+  }
+};
+
 if (window.chrome && window.chrome.webview) {
-  window.chrome.webview.addEventListener("message", ev => {
-    const raw = String(ev.data || "");
-    if (raw.startsWith("CONFIG:")) {
-      state = JSON.parse(raw.slice(7));
-      hydrateUI();
-      postNative("LIST_USER_DICT");
-    } else if (raw.startsWith("USERDICT:")) {
-      userDictData = JSON.parse(raw.slice(9));
-      renderUserDictTable();
-    } else if (raw.startsWith("SAVED:")) {
-      const notified = raw[6] === "1";
-      state = JSON.parse(raw.slice(8));
-      hydrateUI();
-      showToast(notified ? "配置已保存，并经 Named Pipe 热应用！" : "配置已保存到 config.toml");
-    } else if (raw.startsWith("RESET:")) {
-      state = JSON.parse(raw.slice(8));
-      hydrateUI();
-      showToast("已还原默认设置");
-    } else if (raw.startsWith("INFO:")) {
-      showToast(raw.slice(5), true);
-      postNative("LIST_USER_DICT");
-    } else if (raw.startsWith("ERROR:")) {
-      showToast("操作失败: " + raw.slice(6), false);
-    }
-  });
+  window.chrome.webview.addEventListener("message", ev => window.__azpinyinReceive(ev.data));
+  postNative("LOAD");
+} else if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.azpinyin) {
   postNative("LOAD");
 }
 </script>

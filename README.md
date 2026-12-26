@@ -26,7 +26,7 @@
 - `crates/azpinyin-ui-win`：Windows 原生 `Direct2D / DirectWrite` 硬件加速非抢焦点悬浮候选窗（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`、Per-Monitor DPI v2、Win11 DWM 原生圆角、智能防屏幕遮挡与不抢焦点鼠标点选/翻页）。
 - `crates/azpinyin-daemon`：常驻后台服务（持有 91 万词库 + `.gram` 模型 + 用户词库 + 窗口级状态记忆 + Direct2D 悬浮候选窗 + 系统托盘菜单 + UWP 兼容 Named Pipe / Unix Domain Socket）。
 - `frontends/windows-tsf`：极薄 Rust Windows TSF COM DLL（`azpinyin_tsf.dll`，~232 KB，只转发按键/焦点/光标与组合文本，零词库零渲染，永不拖垮宿主程序），附带 `scripts/register-tsf.ps1` 与 `scripts/unregister-tsf.ps1`。
-- `frontends/macos-imkit`：极薄 macOS 原生 Swift `IMKInputController` + 原生 AppKit/CoreGraphics 非激活磨砂 `NSPanel` 候选窗（零 WebView，走 Unix Domain Socket 连接 `azpinyin-daemon`），附带 `scripts/build-macos.sh`。
+- `frontends/macos-imkit`：极薄 macOS 原生 Swift `IMKInputController` + 原生 AppKit/CoreGraphics 非激活悬浮 `NSPanel` 候选窗（支持全主题/横竖排/鼠标点选/翻页箭头/Mode Toast/光标前上下文/菜单栏快捷菜单）+ 原生 `WKWebView` 设置中心（复用同一份 `ui.html`），附带 `scripts/install-macos.sh` 与 `scripts/uninstall-macos.sh`。
 - `crates/azpinyin-dict-builder`：将 Rime 雾凇拼音（`rime-ice` `.dict.yaml`）、英文词表和 Bigram TSV / `.arpa` 编译为紧凑 `.azdict` 文件。
 - `crates/azpinyin-cli`：交互式打字测试台与准确率/延迟基准评测工具。
 
