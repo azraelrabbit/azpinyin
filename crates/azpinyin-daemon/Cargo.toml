@@ -1,0 +1,15 @@
+[package]
+name = "azpinyin-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+azpinyin-config = { path = "../azpinyin-config" }
+azpinyin-core = { path = "../azpinyin-core" }
+azpinyin-lm = { path = "../azpinyin-lm" }
+azpinyin-proto = { path = "../azpinyin-proto" }
+azpinyin-ui-win = { path = "../azpinyin-ui-win" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "azpinyin-ui-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+azpinyin-config = { path = "../azpinyin-config" }
+azpinyin-proto = { path = "../azpinyin-proto" }
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics.workspace = true
+windows.workspace = true
+
+[[bin]]
+name = "azpinyin-ui-preview"
+path = "src/bin/preview.rs"

@@ -1,0 +1,1080 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod tray;
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use azpinyin_config::{AppConfig, Theme};
+use azpinyin_core::{
+    Engine, KeyCode, KeyEvent, LanguageMode, Modifiers, PunctuationMode, UiSnapshot,
+};
+use azpinyin_lm::seed::build_seed_lexicon;
+use azpinyin_lm::{GramModel, Lexicon, UserDict};
+use azpinyin_proto::{
+    CandidateItem, CaretRect, DaemonRequest, DaemonResponse, PopupModel, MOD_ALT, MOD_CTRL,
+    MOD_META, MOD_SHIFT,
+};
+
+#[derive(Debug)]
+enum UiCommand {
+    Update(PopupModel),
+    FlashStatus(PopupModel, Duration),
+    Hide,
+    SetTheme(Theme),
+    HotkeyToggleLanguage,
+}
+
+/// Lock-free flags shared with the Windows low-level keyboard hook (WH_KEYBOARD_LL) so Ctrl+Space
+/// is captured BEFORE Windows 00000010 / VS Code / Windows Terminal whenever azpinyin is active.
+static ACTIVE_TSF_HWND: AtomicU64 = AtomicU64::new(0);
+static CTRL_SPACE_ENABLED: AtomicBool = AtomicBool::new(true);
+static ENGINE_COMPOSING: AtomicBool = AtomicBool::new(false);
+
+struct DaemonState {
+    engine: Engine,
+    config_path: PathBuf,
+    user_dict_path: PathBuf,
+    last_caret: CaretRect,
+    commits_since_save: usize,
+    ui_tx: Sender<UiCommand>,
+}
+
+impl DaemonState {
+    fn handle_request(&mut self, req: DaemonRequest) -> DaemonResponse {
+        match req {
+            DaemonRequest::Ping => DaemonResponse::Ack,
+            DaemonRequest::FocusChange { app_id, window_id } => {
+                let snap = self.engine.on_focus_change(&app_id, window_id);
+                ACTIVE_TSF_HWND.store(window_id, Ordering::Relaxed);
+                ENGINE_COMPOSING.store(false, Ordering::Relaxed);
+                println!(
+                    "[daemon] focus -> {} (hwnd={:#x}, mode={:?}/{:?})",
+                    app_id, window_id, snap.state.language, snap.state.punctuation
+                );
+                let _ = self.ui_tx.send(UiCommand::Hide);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::Blur => {
+                self.engine.clear_composition();
+                ACTIVE_TSF_HWND.store(0, Ordering::Relaxed);
+                ENGINE_COMPOSING.store(false, Ordering::Relaxed);
+                let _ = self.ui_tx.send(UiCommand::Hide);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::UpdateCaret(caret) => {
+                self.last_caret = caret;
+                if self.engine.is_composing() {
+                    let popup = snapshot_to_popup(&self.engine.snapshot(), caret);
+                    let _ = self.ui_tx.send(UiCommand::Update(popup));
+                }
+                DaemonResponse::Ack
+            }
+            DaemonRequest::SetContext(ctx) => {
+                self.engine.set_external_context(&ctx);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::GetPopup => {
+                let popup = snapshot_to_popup(&self.engine.snapshot(), self.last_caret);
+                DaemonResponse::Popup(popup)
+            }
+            DaemonRequest::ReloadConfig => {
+                let cfg = AppConfig::load_or_default(&self.config_path);
+                cfg.apply_to_engine(&mut self.engine);
+                CTRL_SPACE_ENABLED.store(cfg.toggle_lang_ctrl_space, Ordering::Relaxed);
+                if self.user_dict_path.exists() {
+                    if let Ok(ud) = UserDict::load_tsv(&self.user_dict_path) {
+                        self.engine.user_dict = ud;
+                    }
+                } else {
+                    self.engine.user_dict = UserDict::new();
+                }
+                let _ = self.ui_tx.send(UiCommand::SetTheme(cfg.resolved_theme()));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::TestKey {
+                vkey,
+                ch,
+                mods,
+                pressed,
+            } => {
+                // Undo the immediately-preceding self-learning boost if user hits Backspace right after commit
+                if vkey == 0x08 && pressed && mods == 0 && !self.engine.is_composing() {
+                    let _ = self.engine.on_idle_backspace();
+                }
+                let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
+                    return DaemonResponse::TestResult { eat: false };
+                };
+                let eat = self.engine.would_handle_key(ev);
+                DaemonResponse::TestResult { eat }
+            }
+            DaemonRequest::KeyEvent {
+                vkey,
+                ch,
+                mods,
+                pressed,
+                caret,
+            } => {
+                if caret.width > 0 || caret.height > 0 || caret.x != 0 || caret.y != 0 {
+                    self.last_caret = caret;
+                }
+                let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
+                    return DaemonResponse::KeyResult {
+                        handled: false,
+                        preedit: String::new(),
+                        commit_text: None,
+                    };
+                };
+
+                // Solo Shift/Ctrl-tap release sent from TSF triggers ToggleLanguage cleanly
+                if !pressed
+                    && matches!(
+                        ev.code,
+                        KeyCode::LeftShift
+                            | KeyCode::RightShift
+                            | KeyCode::LeftCtrl
+                            | KeyCode::RightCtrl
+                    )
+                {
+                    if self.engine.keymap.tap_modifier_bindings.contains_key(&ev.code) {
+                        let prev_state = self.engine.state_mgr.current();
+                        let _ = self.engine.process_key(KeyEvent {
+                            code: ev.code,
+                            modifiers: Modifiers::NONE,
+                            pressed: true,
+                        });
+                        let out = self.engine.process_key(KeyEvent {
+                            code: ev.code,
+                            modifiers: Modifiers::NONE,
+                            pressed: false,
+                        });
+                        let next_state = out.snapshot.state;
+                        if next_state != prev_state {
+                            let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                            let _ = self
+                                .ui_tx
+                                .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                        } else {
+                            let _ = self.ui_tx.send(UiCommand::Hide);
+                        }
+                        return DaemonResponse::KeyResult {
+                            handled: true,
+                            preedit: out.snapshot.preedit,
+                            commit_text: out.commit_text,
+                        };
+                    }
+                    return DaemonResponse::KeyResult {
+                        handled: false,
+                        preedit: String::new(),
+                        commit_text: None,
+                    };
+                }
+
+                let prev_state = self.engine.state_mgr.current();
+                let out = self.engine.process_key(ev);
+                if out.commit_text.is_some() {
+                    self.commits_since_save += 1;
+                    if self.commits_since_save >= 5 {
+                        let _ = self.engine.user_dict.save_tsv(&self.user_dict_path);
+                        self.commits_since_save = 0;
+                    }
+                }
+
+                ENGINE_COMPOSING.store(out.snapshot.is_composing, Ordering::Relaxed);
+                if out.snapshot.is_composing {
+                    let popup = snapshot_to_popup(&out.snapshot, self.last_caret);
+                    let _ = self.ui_tx.send(UiCommand::Update(popup));
+                } else if out.snapshot.state != prev_state {
+                    println!(
+                        "[daemon] mode -> {:?} / {:?}",
+                        out.snapshot.state.language, out.snapshot.state.punctuation
+                    );
+                    let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                    let _ = self
+                        .ui_tx
+                        .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                } else {
+                    let _ = self.ui_tx.send(UiCommand::Hide);
+                }
+
+                DaemonResponse::KeyResult {
+                    handled: out.handled,
+                    preedit: out.snapshot.preedit,
+                    commit_text: out.commit_text,
+                }
+            }
+        }
+    }
+}
+
+fn mode_toast_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
+    let lang = match snap.state.language {
+        LanguageMode::Chinese => "中",
+        LanguageMode::English => "英",
+    };
+    let punct = match snap.state.punctuation {
+        PunctuationMode::English => "En",
+        PunctuationMode::Chinese => "中标",
+    };
+    let label = match snap.state.language {
+        LanguageMode::Chinese => match snap.state.punctuation {
+            PunctuationMode::English => "中文 · 英文标点",
+            PunctuationMode::Chinese => "中文 · 中文标点",
+        },
+        LanguageMode::English => "English",
+    };
+    PopupModel {
+        visible: true,
+        preedit: label.to_string(),
+        language_badge: lang.to_string(),
+        punct_badge: punct.to_string(),
+        candidates: Vec::new(),
+        highlighted: 0,
+        page: 0,
+        has_prev_page: false,
+        has_next_page: false,
+        caret,
+    }
+}
+
+fn snapshot_to_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
+    let lang = match snap.state.language {
+        LanguageMode::Chinese => "中",
+        LanguageMode::English => "英",
+    };
+    let punct = match snap.state.punctuation {
+        PunctuationMode::English => "En",
+        PunctuationMode::Chinese => "中标",
+    };
+    let candidates = snap
+        .page_candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let label = if snap.vmode_alpha_select && i < 9 {
+                ((b'a' + i as u8) as char).to_string()
+            } else {
+                (i + 1).to_string()
+            };
+            CandidateItem {
+                label,
+                text: c.text.clone(),
+                comment: c.comment.clone(),
+            }
+        })
+        .collect();
+    let has_prev_page = snap.page > 0;
+    let has_next_page = (snap.page + 1) * snap.page_size < snap.total_candidates;
+
+    PopupModel {
+        visible: snap.is_composing,
+        preedit: snap.preedit.clone(),
+        language_badge: lang.to_string(),
+        punct_badge: punct.to_string(),
+        candidates,
+        highlighted: snap.highlighted_in_page,
+        page: snap.page,
+        has_prev_page,
+        has_next_page,
+        caret,
+    }
+}
+
+fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> Option<KeyEvent> {
+    let modifiers = Modifiers {
+        ctrl: (mods_bits & MOD_CTRL) != 0,
+        shift: (mods_bits & MOD_SHIFT) != 0,
+        alt: (mods_bits & MOD_ALT) != 0,
+        meta: (mods_bits & MOD_META) != 0,
+    };
+
+    // Standard Win32 VK_* constants
+    let code = match vkey {
+        0x08 => KeyCode::Backspace,
+        0x09 => KeyCode::Tab,
+        0x0D => KeyCode::Enter,
+        0x1B => KeyCode::Escape,
+        0x20 => KeyCode::Space,
+        0x21 => KeyCode::PageUp,
+        0x22 => KeyCode::PageDown,
+        0x25 => KeyCode::Left,
+        0x26 => KeyCode::Up,
+        0x27 => KeyCode::Right,
+        0x28 => KeyCode::Down,
+        0x2E => KeyCode::Delete,
+        0xA0 | 0x10 => KeyCode::LeftShift,
+        0xA1 => KeyCode::RightShift,
+        0xA2 | 0x11 => KeyCode::LeftCtrl,
+        0xA3 => KeyCode::RightCtrl,
+        0x14 => KeyCode::CapsLock,
+        0xBC if !modifiers.shift => KeyCode::Comma,
+        0xBE if !modifiers.shift => KeyCode::Period,
+        0xBD if !modifiers.shift => KeyCode::Minus,
+        0xBB if !modifiers.shift => KeyCode::Equal,
+        0xDB if !modifiers.shift => KeyCode::LeftBracket,
+        0xDD if !modifiers.shift => KeyCode::RightBracket,
+        _ => {
+            if let Some(c) = ch {
+                KeyCode::Char(c)
+            } else if (0x41..=0x5A).contains(&vkey) {
+                let c = (vkey as u8) as char;
+                KeyCode::Char(if modifiers.shift {
+                    c
+                } else {
+                    c.to_ascii_lowercase()
+                })
+            } else if (0x30..=0x39).contains(&vkey) && !modifiers.shift {
+                KeyCode::Char((vkey as u8) as char)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    Some(KeyEvent {
+        code,
+        modifiers,
+        pressed,
+    })
+}
+
+fn resolve_data_file(cli_opt: Option<PathBuf>, default_rel: &str) -> PathBuf {
+    if let Some(p) = cli_opt {
+        return p;
+    }
+    let rel = PathBuf::from(default_rel);
+    if rel.exists() {
+        return rel;
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut dir = exe.parent();
+        let mut fallback_dir_match: Option<PathBuf> = None;
+        for _ in 0..4 {
+            let Some(d) = dir else {
+                break;
+            };
+            let cand = d.join(default_rel);
+            if cand.exists() {
+                return cand;
+            }
+            if fallback_dir_match.is_none() && cand.parent().is_some_and(|p| p.exists()) {
+                fallback_dir_match = Some(cand);
+            }
+            dir = d.parent();
+        }
+        if let Some(cand) = fallback_dir_match {
+            return cand;
+        }
+    }
+    rel
+}
+
+fn is_installed_under_program_files() -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\program files\\") || lower.contains("\\program files (x86)\\")
+}
+
+fn resolve_user_file(cli_opt: Option<PathBuf>, filename: &str) -> PathBuf {
+    if let Some(p) = cli_opt {
+        return p;
+    }
+    if is_installed_under_program_files() {
+        if let Ok(appdata) = env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("azpinyin");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join(filename);
+        }
+    }
+    resolve_data_file(None, &format!("data/{filename}"))
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_guard() -> Option<isize> {
+    use std::ffi::c_void;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    let name: Vec<u16> = "Local\\azpinyin-daemon-singleton\0"
+        .encode_utf16()
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(0);
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(handle as isize)
+}
+
+fn main() {
+    #[cfg(windows)]
+    let _instance_guard = match acquire_single_instance_guard() {
+        Some(h) => h,
+        None => return,
+    };
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut dict_arg = None;
+    let mut gram_arg = None;
+    let mut config_arg = None;
+    let mut user_dict_arg = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dict" if i + 1 < args.len() => {
+                i += 1;
+                dict_arg = Some(PathBuf::from(&args[i]));
+            }
+            "--gram" if i + 1 < args.len() => {
+                i += 1;
+                gram_arg = Some(PathBuf::from(&args[i]));
+            }
+            "--config" if i + 1 < args.len() => {
+                i += 1;
+                config_arg = Some(PathBuf::from(&args[i]));
+            }
+            "--user-dict" if i + 1 < args.len() => {
+                i += 1;
+                user_dict_arg = Some(PathBuf::from(&args[i]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let dict_path = resolve_data_file(dict_arg, "data/azpinyin.azdict");
+    let gram_path = if let Some(p) = gram_arg {
+        p
+    } else {
+        // Automatically prefer Wanxiang enhanced .gram (zero-copy mmap, ~1 MB private RAM) if present
+        let wanxiang = resolve_data_file(None, "data/raw/wanxiang-lts-zh-hans.gram");
+        if wanxiang.exists() {
+            wanxiang
+        } else {
+            resolve_data_file(None, "data/raw/zh-hans-t-essay-bgw.gram")
+        }
+    };
+    let config_path = resolve_user_file(config_arg, "config.toml");
+    let user_dict_path = resolve_user_file(user_dict_arg, "user_dict.tsv");
+
+    let t0 = Instant::now();
+    let lex = if dict_path.exists() {
+        match Lexicon::load_binary(&dict_path) {
+            Ok(l) => {
+                println!(
+                    "[daemon] Loaded {} ({} words) in {:.1} ms",
+                    dict_path.display(),
+                    l.word_count(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                l
+            }
+            Err(e) => {
+                eprintln!("[daemon] Failed to load {}: {e}, falling back to seed", dict_path.display());
+                build_seed_lexicon()
+            }
+        }
+    } else {
+        println!("[daemon] {} not found, using built-in seed lexicon", dict_path.display());
+        build_seed_lexicon()
+    };
+
+    let gram = if gram_path.exists() {
+        let tg = Instant::now();
+        match GramModel::load(&gram_path) {
+            Ok(g) => {
+                println!(
+                    "[daemon] Loaded {} ({} DA units) in {:.1} ms",
+                    gram_path.display(),
+                    g.unit_count(),
+                    tg.elapsed().as_secs_f64() * 1000.0
+                );
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("[daemon] Failed to load {}: {e}", gram_path.display());
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let user_dict = if user_dict_path.exists() {
+        UserDict::load_tsv(&user_dict_path).unwrap_or_default()
+    } else {
+        UserDict::new()
+    };
+
+    let cfg = AppConfig::load_or_default(&config_path);
+    println!(
+        "[daemon] Config: {} (default={:?}, punct={:?}, scope={:?})",
+        config_path.display(),
+        cfg.default_language,
+        cfg.default_punctuation,
+        cfg.state_scope
+    );
+    let initial_theme = cfg.resolved_theme();
+    let mut engine = Engine::with_gram(lex, gram, user_dict);
+    cfg.apply_to_engine(&mut engine);
+    CTRL_SPACE_ENABLED.store(cfg.toggle_lang_ctrl_space, Ordering::Relaxed);
+
+    let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
+    let hook_ui_tx = ui_tx.clone();
+    let state = Arc::new(Mutex::new(DaemonState {
+        engine,
+        config_path,
+        user_dict_path,
+        last_caret: CaretRect::default(),
+        commits_since_save: 0,
+        ui_tx,
+    }));
+
+    #[cfg(windows)]
+    {
+        let pipe_state = Arc::clone(&state);
+        thread::spawn(move || {
+            win_pipe::run_pipe_server(pipe_state);
+        });
+        run_windows_ui_loop(initial_theme, ui_rx, hook_ui_tx, state);
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = (initial_theme, ui_rx, hook_ui_tx);
+        unix_ipc::run_unix_socket_server(state);
+    }
+}
+
+#[cfg(windows)]
+static HOOK_TX: std::sync::OnceLock<Mutex<Option<Sender<UiCommand>>>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn ctrl_space_ll_hook(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, WM_KEYDOWN,
+    };
+
+    if code >= 0 && wparam.0 as u32 == WM_KEYDOWN {
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if kb.vkCode == VK_SPACE.0 as u32 && CTRL_SPACE_ENABLED.load(Ordering::Relaxed) {
+            let active = ACTIVE_TSF_HWND.load(Ordering::Relaxed);
+            if active != 0 && !ENGINE_COMPOSING.load(Ordering::Relaxed) {
+                let fg = unsafe { GetForegroundWindow() }.0 as u64;
+                if fg == active {
+                    let ctrl = (unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000) != 0;
+                    let shift = (unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } as u16 & 0x8000) != 0;
+                    let alt = (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
+                    let win = ((unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) }
+                        | unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) })
+                        as u16
+                        & 0x8000)
+                        != 0;
+                    if ctrl && !shift && !alt && !win {
+                        if let Some(lock) = HOOK_TX.get() {
+                            if let Ok(guard) = lock.lock() {
+                                if let Some(tx) = guard.as_ref() {
+                                    let _ = tx.send(UiCommand::HotkeyToggleLanguage);
+                                }
+                            }
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(windows)]
+fn run_windows_ui_loop(
+    initial_theme: Theme,
+    ui_rx: Receiver<UiCommand>,
+    hook_ui_tx: Sender<UiCommand>,
+    state: Arc<Mutex<DaemonState>>,
+) {
+    use azpinyin_ui_win::PopupAction;
+    use tray::{SystemTray, TrayAction};
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    };
+
+    let mut popup = azpinyin_ui_win::CandidatePopup::new(initial_theme)
+        .expect("failed to create Direct2D candidate popup");
+    let mut tray_icon = SystemTray::new().ok();
+
+    let _ = HOOK_TX.set(Mutex::new(Some(hook_ui_tx)));
+    let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ctrl_space_ll_hook), None, 0) }.ok();
+
+    println!(
+        "[daemon] Ready on Named Pipe {} (Direct2D UI + System Tray + Ctrl+Space hook active)",
+        azpinyin_proto::WINDOWS_PIPE_NAME
+    );
+
+    let mut toast_deadline: Option<Instant> = None;
+
+    loop {
+        while let Ok(cmd) = ui_rx.try_recv() {
+            match cmd {
+                UiCommand::Update(model) => {
+                    toast_deadline = None;
+                    popup.update(&model);
+                }
+                UiCommand::FlashStatus(model, dur) => {
+                    popup.update(&model);
+                    toast_deadline = Some(Instant::now() + dur);
+                }
+                UiCommand::Hide => {
+                    toast_deadline = None;
+                    popup.hide();
+                }
+                UiCommand::SetTheme(theme) => {
+                    let _ = popup.set_theme(theme);
+                }
+                UiCommand::HotkeyToggleLanguage => {
+                    if let Ok(mut guard) = state.lock() {
+                        let new_state = guard.engine.state_mgr.toggle_language();
+                        println!(
+                            "[daemon] Ctrl+Space -> {:?} / {:?}",
+                            new_state.language, new_state.punctuation
+                        );
+                        let mut caret = guard.last_caret;
+                        if caret.x == 0 && caret.y == 0 {
+                            let mut pt = POINT::default();
+                            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                caret = CaretRect {
+                                    x: pt.x,
+                                    y: pt.y,
+                                    width: 2,
+                                    height: 22,
+                                };
+                            }
+                        }
+                        let snap = guard.engine.snapshot();
+                        let status = mode_toast_popup(&snap, caret);
+                        popup.update(&status);
+                        toast_deadline = Some(Instant::now() + Duration::from_millis(850));
+                    }
+                }
+            }
+        }
+        if let Some(deadline) = toast_deadline {
+            if Instant::now() >= deadline {
+                toast_deadline = None;
+                popup.hide();
+            }
+        }
+        popup.pump_messages();
+
+        // Forward zero-focus-steal mouse clicks on candidate items / pager arrows via synthetic VK
+        for act in popup.drain_actions() {
+            match act {
+                PopupAction::SelectCandidate(slot) if slot < 9 => {
+                    let use_alpha = state
+                        .lock()
+                        .map(|g| g.engine.vmode_uses_alpha_select())
+                        .unwrap_or(false);
+                    let vk = if use_alpha {
+                        (b'A' + slot as u8) as u16
+                    } else {
+                        (b'1' + slot as u8) as u16
+                    };
+                    send_synthetic_vk(vk);
+                }
+                PopupAction::PagePrev => send_synthetic_vk(0x21), // VK_PRIOR (PageUp)
+                PopupAction::PageNext => send_synthetic_vk(0x22), // VK_NEXT (PageDown)
+                _ => {}
+            }
+        }
+
+        if let Some(t) = tray_icon.as_mut() {
+            for act in t.drain_actions() {
+                match act {
+                    TrayAction::OpenSettings => spawn_native_settings(&state),
+                    TrayAction::SetThemePreset(preset_id) => {
+                        if let Ok(mut guard) = state.lock() {
+                            let mut cfg = AppConfig::load_or_default(&guard.config_path);
+                            cfg.theme_preset = preset_id.to_string();
+                            cfg.custom_background = None;
+                            cfg.custom_highlight_bg = None;
+                            cfg.custom_text = None;
+                            let _ = cfg.save(&guard.config_path);
+                            cfg.apply_to_engine(&mut guard.engine);
+                            let _ = popup.set_theme(cfg.resolved_theme());
+                        }
+                    }
+                    TrayAction::ReloadConfig => {
+                        if let Ok(mut guard) = state.lock() {
+                            let _ = guard.handle_request(DaemonRequest::ReloadConfig);
+                        }
+                    }
+                    TrayAction::Quit => {
+                        if let Ok(guard) = state.lock() {
+                            let _ = guard.engine.user_dict.save_tsv(&guard.user_dict_path);
+                        }
+                        if let Some(h) = kb_hook {
+                            let _ = unsafe { UnhookWindowsHookEx(h) };
+                        }
+                        drop(tray_icon);
+                        return;
+                    }
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(windows)]
+fn spawn_native_settings(state: &Arc<Mutex<DaemonState>>) {
+    let cfg_path = state
+        .lock()
+        .map(|g| g.config_path.clone())
+        .unwrap_or_else(|_| PathBuf::from("data/config.toml"));
+    let exe_path = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("azpinyin-settings.exe")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("azpinyin-settings.exe"));
+    let _ = Command::new(exe_path).arg("--config").arg(cfg_path).spawn();
+}
+
+#[cfg(windows)]
+fn send_synthetic_vk(vk: u16) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(unix)]
+mod unix_ipc {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use azpinyin_proto::{unix_socket_path, DaemonRequest, DaemonResponse};
+
+    use super::DaemonState;
+
+    pub fn run_unix_socket_server(state: Arc<Mutex<DaemonState>>) {
+        let sock_path = unix_socket_path();
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind unix domain socket");
+        println!("[daemon] Ready on Unix Domain Socket {sock_path}");
+
+        for stream in listener.incoming().flatten() {
+            let st = Arc::clone(&state);
+            thread::spawn(move || handle_unix_client(stream, st));
+        }
+    }
+
+    fn handle_unix_client(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
+        let Ok(cloned) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(cloned);
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            if let Some(req) = DaemonRequest::decode_line(&line) {
+                let resp = if let Ok(mut guard) = state.lock() {
+                    guard.handle_request(req)
+                } else {
+                    DaemonResponse::Ack
+                };
+                let out = resp.encode_line();
+                if stream.write_all(out.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            line.clear();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use azpinyin_proto::{DaemonRequest, WINDOWS_PIPE_NAME};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+
+    use super::DaemonState;
+
+    /// SDDL allowing Everyone (WD) + ALL APPLICATION PACKAGES (AC / UWP / Terminal)
+    /// + ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2 / Win11 SearchHost / StartMenu LPAC) + Low Integrity (LW).
+    const PIPE_SDDL: PCWSTR =
+        w!("D:(A;;GRGW;;;WD)(A;;GRGW;;;AC)(A;;GRGW;;;S-1-15-2-2)S:(ML;;NW;;;LW)");
+
+    pub fn run_pipe_server(state: Arc<Mutex<DaemonState>>) {
+        let pipe_name: Vec<u16> = OsStr::new(WINDOWS_PIPE_NAME)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+
+        loop {
+            let handle = create_pipe_instance(&pipe_name);
+            if handle == INVALID_HANDLE_VALUE {
+                eprintln!("[daemon] CreateNamedPipeW failed, retrying...");
+                thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+
+            let connected = unsafe { ConnectNamedPipe(handle, None) }.is_ok()
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+
+            if !connected {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                continue;
+            }
+
+            let client_state = Arc::clone(&state);
+            let raw_handle = handle.0 as usize;
+            thread::spawn(move || {
+                handle_client(HANDLE(raw_handle as *mut _), client_state);
+            });
+        }
+    }
+
+    fn create_pipe_instance(pipe_name: &[u16]) -> HANDLE {
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let has_sd = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PIPE_SDDL,
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .is_ok()
+        };
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: if has_sd { sd.0 } else { std::ptr::null_mut() },
+            bInheritHandle: false.into(),
+        };
+
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_name.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                8192,
+                8192,
+                0,
+                if has_sd { Some(&sa) } else { None },
+            )
+        };
+
+        if has_sd && !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+
+        handle
+    }
+
+    fn handle_client(handle: HANDLE, state: Arc<Mutex<DaemonState>>) {
+        let mut buf = [0u8; 4096];
+        let mut pending = String::new();
+
+        loop {
+            let mut bytes_read = 0u32;
+            let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut bytes_read), None) }.is_ok();
+            if !ok || bytes_read == 0 {
+                break;
+            }
+            pending.push_str(&String::from_utf8_lossy(&buf[..bytes_read as usize]));
+
+            while let Some(nl) = pending.find('\n') {
+                let line: String = pending.drain(..=nl).collect();
+                if let Some(req) = DaemonRequest::decode_line(&line) {
+                    let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.handle_request(req)
+                    }))
+                    .unwrap_or_else(|_| {
+                        eprintln!("[daemon] Recovered from panic while handling IPC request");
+                        azpinyin_proto::DaemonResponse::Ack
+                    });
+                    let out = resp.encode_line();
+                    let mut written = 0u32;
+                    let _ = unsafe {
+                        WriteFile(handle, Some(out.as_bytes()), Some(&mut written), None)
+                    };
+                }
+            }
+        }
+
+        unsafe {
+            let _ = DisconnectNamedPipe(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_state_handles_focus_keys_and_reload() {
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::new(build_seed_lexicon(), UserDict::new());
+        let mut st = DaemonState {
+            engine,
+            config_path: PathBuf::from("nonexistent.toml"),
+            user_dict_path: std::env::temp_dir().join("azpinyin_daemon_test_ud.tsv"),
+            last_caret: CaretRect {
+                x: 100,
+                y: 200,
+                width: 2,
+                height: 20,
+            },
+            commits_since_save: 0,
+            ui_tx: tx,
+        };
+
+        // Notepad window 1 -> Chinese mode
+        assert_eq!(
+            st.handle_request(DaemonRequest::FocusChange {
+                app_id: "notepad.exe".to_string(),
+                window_id: 1,
+            }),
+            DaemonResponse::Ack
+        );
+        // TestKey 'n' -> eat = true
+        assert_eq!(
+            st.handle_request(DaemonRequest::TestKey {
+                vkey: 0x4E,
+                ch: Some('n'),
+                mods: 0,
+                pressed: true,
+            }),
+            DaemonResponse::TestResult { eat: true }
+        );
+        // Type 'n', 'h' -> composing "你好"
+        let r1 = st.handle_request(DaemonRequest::KeyEvent {
+            vkey: 0x4E,
+            ch: Some('n'),
+            mods: 0,
+            pressed: true,
+            caret: CaretRect { x: 100, y: 200, width: 2, height: 20 },
+        });
+        assert!(matches!(r1, DaemonResponse::KeyResult { handled: true, .. }));
+        let _ = st.handle_request(DaemonRequest::KeyEvent {
+            vkey: 0x48,
+            ch: Some('h'),
+            mods: 0,
+            pressed: true,
+            caret: CaretRect { x: 100, y: 200, width: 2, height: 20 },
+        });
+        // Space commits "你好"
+        let r_commit = st.handle_request(DaemonRequest::KeyEvent {
+            vkey: 0x20,
+            ch: Some(' '),
+            mods: 0,
+            pressed: true,
+            caret: CaretRect { x: 100, y: 200, width: 2, height: 20 },
+        });
+        assert_eq!(
+            r_commit,
+            DaemonResponse::KeyResult {
+                handled: true,
+                preedit: String::new(),
+                commit_text: Some("你好".to_string()),
+            }
+        );
+
+        // Drain UI commands to verify popup updates were emitted
+        let mut saw_update = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::Update(_)) {
+                saw_update = true;
+            }
+        }
+        assert!(saw_update);
+    }
+}

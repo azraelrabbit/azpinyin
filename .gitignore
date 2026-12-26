@@ -1,0 +1,8 @@
+/target/
+/data/
+*.pdb
+*.azdict
+*.gram
+*.userdict.tmp
+.DS_Store
+Thumbs.db

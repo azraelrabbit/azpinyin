@@ -1,0 +1,8 @@
+[package]
+name = "azpinyin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+azpinyin-lm = { path = "../azpinyin-lm" }

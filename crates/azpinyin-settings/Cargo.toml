@@ -1,0 +1,16 @@
+[package]
+name = "azpinyin-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+azpinyin-config = { path = "../azpinyin-config" }
+azpinyin-core = { path = "../azpinyin-core" }
+azpinyin-lm = { path = "../azpinyin-lm" }
+azpinyin-proto = { path = "../azpinyin-proto" }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.38.2"
+windows.workspace = true
+windows-core.workspace = true

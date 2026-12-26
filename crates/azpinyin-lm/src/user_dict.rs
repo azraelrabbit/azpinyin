@@ -1,0 +1,243 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+use crate::dict::Lexicon;
+
+#[derive(Debug, Clone)]
+pub struct UserEntry {
+    pub text: String,
+    pub pinyin: String,
+    pub count: u32,
+    pub last_used_ts: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UserDict {
+    /// Normalized pinyin key -> user entries.
+    phrases: HashMap<String, Vec<UserEntry>>,
+    /// (prev_text, next_text) -> co-occurrence count.
+    bigrams: HashMap<(String, String), u32>,
+    /// Deleted (pinyin_key, text) tombstones so bad words stay hidden.
+    deleted: HashSet<(String, String)>,
+}
+
+impl UserDict {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_commit(
+        &mut self,
+        text: &str,
+        pinyin: &str,
+        prev_text: Option<&str>,
+        now_ts: u64,
+    ) {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        if !text.is_empty() && !norm_py.is_empty() {
+            self.deleted.remove(&(norm_py.clone(), text.to_string()));
+            let bucket = self.phrases.entry(norm_py.clone()).or_default();
+            if let Some(existing) = bucket.iter_mut().find(|e| e.text == text) {
+                existing.count = existing.count.saturating_add(1);
+                existing.last_used_ts = now_ts;
+            } else {
+                bucket.push(UserEntry {
+                    text: text.to_string(),
+                    pinyin: norm_py,
+                    count: 1,
+                    last_used_ts: now_ts,
+                });
+            }
+            bucket.sort_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| b.last_used_ts.cmp(&a.last_used_ts))
+            });
+        }
+
+        if let Some(prev) = prev_text {
+            if !prev.is_empty() && !text.is_empty() {
+                let entry = self
+                    .bigrams
+                    .entry((prev.to_string(), text.to_string()))
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn undo_commit(&mut self, text: &str, pinyin: &str, prev_text: Option<&str>) {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        if !text.is_empty() && !norm_py.is_empty() {
+            if let Some(bucket) = self.phrases.get_mut(&norm_py) {
+                if let Some(pos) = bucket.iter().position(|e| e.text == text) {
+                    if bucket[pos].count <= 1 {
+                        bucket.remove(pos);
+                    } else {
+                        bucket[pos].count -= 1;
+                    }
+                }
+                if bucket.is_empty() {
+                    self.phrases.remove(&norm_py);
+                }
+            }
+        }
+        if let Some(prev) = prev_text {
+            if !prev.is_empty() && !text.is_empty() {
+                let key = (prev.to_string(), text.to_string());
+                if let Some(c) = self.bigrams.get_mut(&key) {
+                    if *c <= 1 {
+                        self.bigrams.remove(&key);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn delete_phrase(&mut self, pinyin: &str, text: &str) {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        if let Some(bucket) = self.phrases.get_mut(&norm_py) {
+            bucket.retain(|e| e.text != text);
+            if bucket.is_empty() {
+                self.phrases.remove(&norm_py);
+            }
+        }
+        self.deleted.insert((norm_py, text.to_string()));
+    }
+
+    pub fn remove_learned_only(&mut self, pinyin: &str, text: &str) {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        if let Some(bucket) = self.phrases.get_mut(&norm_py) {
+            bucket.retain(|e| e.text != text);
+            if bucket.is_empty() {
+                self.phrases.remove(&norm_py);
+            }
+        }
+    }
+
+    pub fn restore_deleted(&mut self, pinyin: &str, text: &str) {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        self.deleted.remove(&(norm_py, text.to_string()));
+    }
+
+    /// Return all learned phrases sorted by count desc, then recency desc (for Settings UI table).
+    pub fn list_entries(&self) -> Vec<UserEntry> {
+        let mut out: Vec<UserEntry> = self
+            .phrases
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect();
+        out.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_used_ts.cmp(&a.last_used_ts))
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        out
+    }
+
+    /// Return all blocked/deleted `(pinyin, text)` tombstones sorted alphabetically.
+    pub fn list_deleted(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.deleted.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn is_deleted(&self, pinyin: &str, text: &str) -> bool {
+        let norm_py = Lexicon::normalize_pinyin_key(pinyin);
+        self.deleted.contains(&(norm_py, text.to_string()))
+    }
+
+    pub fn lookup(&self, pinyin_key: &str) -> &[UserEntry] {
+        self.phrases
+            .get(pinyin_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Compute additive user preference bonus (frequency + recency).
+    pub fn phrase_bonus(&self, entry: &UserEntry, now_ts: u64) -> f32 {
+        let freq_boost = (entry.count as f32 + 1.0).log2() * 1.15;
+        let age_hours = now_ts.saturating_sub(entry.last_used_ts) as f32 / 3600.0;
+        let recency_boost = 0.8 / (1.0 + age_hours / 48.0);
+        1.2 + freq_boost + recency_boost
+    }
+
+    pub fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
+        match self.bigrams.get(&(prev.to_string(), next.to_string())) {
+            Some(&c) if c > 0 => 0.7 + (c as f32).log2() * 0.6,
+            _ => 0.0,
+        }
+    }
+
+    pub fn save_tsv(&self, path: &Path) -> io::Result<()> {
+        let tmp_path = path.with_extension("userdict.tmp");
+        {
+            let file = File::create(&tmp_path)?;
+            let mut w = BufWriter::new(file);
+            writeln!(w, "# azpinyin user dict v1")?;
+            for bucket in self.phrases.values() {
+                for entry in bucket {
+                    writeln!(
+                        w,
+                        "P\t{}\t{}\t{}\t{}",
+                        entry.text, entry.pinyin, entry.count, entry.last_used_ts
+                    )?;
+                }
+            }
+            for ((prev, next), count) in &self.bigrams {
+                writeln!(w, "B\t{}\t{}\t{}", prev, next, count)?;
+            }
+            for (py, text) in &self.deleted {
+                writeln!(w, "D\t{}\t{}", py, text)?;
+            }
+            w.flush()?;
+        }
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path)
+    }
+
+    pub fn load_tsv(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut dict = Self::new();
+        for line in reader.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["P", text, py, count, ts] => {
+                    let count = count.parse::<u32>().unwrap_or(1);
+                    let ts = ts.parse::<u64>().unwrap_or(0);
+                    let norm_py = Lexicon::normalize_pinyin_key(py);
+                    dict.phrases.entry(norm_py.clone()).or_default().push(UserEntry {
+                        text: (*text).to_string(),
+                        pinyin: norm_py,
+                        count,
+                        last_used_ts: ts,
+                    });
+                }
+                ["B", prev, next, count] => {
+                    let count = count.parse::<u32>().unwrap_or(1);
+                    dict.bigrams
+                        .insert(((*prev).to_string(), (*next).to_string()), count);
+                }
+                ["D", py, text] => {
+                    let norm_py = Lexicon::normalize_pinyin_key(py);
+                    dict.deleted.insert((norm_py, (*text).to_string()));
+                }
+                _ => {}
+            }
+        }
+        Ok(dict)
+    }
+}

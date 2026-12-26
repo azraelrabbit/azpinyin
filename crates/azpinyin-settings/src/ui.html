@@ -1,0 +1,855 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>azpinyin 设置中心</title>
+<style>
+  :root {
+    --bg: #111318;
+    --panel: #181b23;
+    --card: #1f232e;
+    --border: #2d3344;
+    --text: #e8ecf5;
+    --muted: #8f9bb3;
+    --accent: #4c8dff;
+    --accent-hover: #679fff;
+    --danger: #e5534b;
+    --ok: #3fb950;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  input, select, textarea { user-select: text; }
+  body {
+    font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+    font-size: 14px;
+  }
+  aside {
+    width: 215px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 18px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .brand { padding: 6px 12px 16px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+  .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+  .brand p { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .nav-btn {
+    background: transparent; border: none; color: var(--muted); text-align: left;
+    padding: 9px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; transition: 0.14s;
+  }
+  .nav-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
+  .nav-btn.active { background: rgba(76,141,255,0.16); color: var(--accent); font-weight: 600; }
+  .sidebar-footer { margin-top: auto; display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .btn { border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; transition: 0.14s; }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+  .btn-ghost:hover { color: var(--text); border-color: var(--muted); }
+  .btn-danger { background: rgba(229,83,75,0.16); color: #ff8e88; border: 1px solid rgba(229,83,75,0.4); }
+  .btn-danger:hover { background: rgba(229,83,75,0.28); }
+  main { flex: 1; overflow-y: auto; padding: 20px 26px 40px; }
+  .preview-bar {
+    background: radial-gradient(circle at top right, rgba(76,141,255,0.14), transparent 60%), var(--panel);
+    border: 1px solid var(--border); border-radius: 14px; padding: 15px 18px; margin-bottom: 18px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .preview-title { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  .popup-preview {
+    display: inline-flex; flex-direction: column; gap: 6px; padding: 9px 12px;
+    border: 1px solid transparent; box-shadow: 0 12px 28px rgba(0,0,0,0.42);
+    width: fit-content; transition: all 0.14s ease;
+  }
+  .popup-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .popup-badge { font-size: 11px; padding: 2px 7px; border-radius: 4px; font-weight: 600; }
+  .popup-cands { display: flex; gap: 8px; flex-wrap: wrap; }
+  .popup-cands.vertical { flex-direction: column; gap: 4px; }
+  .cand-item { display: flex; align-items: baseline; gap: 5px; padding: 3px 8px; border-radius: 6px; }
+  .cand-comment { font-size: 11px; opacity: 0.78; }
+  section { display: none; flex-direction: column; gap: 14px; }
+  section.active { display: flex; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+  .card h2 { font-size: 15px; font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  .row:last-child { border-bottom: none; }
+  .row-info small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+  select, input[type="text"], input[type="number"] {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px; font-size: 13px; min-width: 170px;
+  }
+  input[type="color"] { width: 40px; height: 28px; border: 1px solid var(--border); border-radius: 6px; background: transparent; cursor: pointer; }
+  .switch { position: relative; width: 42px; height: 24px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; background: #363d4f; border-radius: 24px; cursor: pointer; transition: 0.16s; }
+  .slider:before { content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: 0.16s; }
+  input:checked + .slider { background: var(--accent); }
+  input:checked + .slider:before { transform: translateX(18px); }
+  .check-group { display: flex; flex-wrap: wrap; gap: 14px; padding: 4px 0; }
+  .check-item { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; font-size: 13.5px; }
+  .check-item.disabled { opacity: 0.42; pointer-events: none; }
+  .pill-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+  .pill { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+  .pill.on { border-color: var(--accent); background: rgba(76,141,255,0.16); }
+  .preset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+  .preset-card { border: 2px solid var(--border); border-radius: 10px; padding: 12px; cursor: pointer; transition: 0.14s; }
+  .preset-card.selected { border-color: var(--accent); }
+  .preset-swatches { display: flex; gap: 6px; margin-top: 8px; }
+  .swatch { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.2); }
+  .kv-list { display: flex; flex-direction: column; gap: 8px; }
+  .kv-row { display: flex; gap: 8px; align-items: center; }
+  .kv-row input { flex: 1; }
+  .toast {
+    position: fixed; right: 22px; bottom: 22px; background: var(--ok); color: #0b160e;
+    padding: 9px 16px; border-radius: 8px; font-weight: 600;
+    opacity: 0; transform: translateY(10px); transition: 0.2s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>azpinyin</h1>
+    <p>纯粹 · 稳定 · 零端口</p>
+  </div>
+  <button class="nav-btn active" data-tab="theme">外观与主题</button>
+  <button class="nav-btn" data-tab="general">常规与状态记忆</button>
+  <button class="nav-btn" data-tab="keymap">按键与导航</button>
+  <button class="nav-btn" data-tab="fuzzy">模糊音规则</button>
+  <button class="nav-btn" data-tab="lexicon">词库与自学习</button>
+  <button class="nav-btn" data-tab="advanced">高级与 V 模式</button>
+  <div class="sidebar-footer">
+    <button class="btn btn-primary" id="saveBtn">保存并热应用</button>
+    <button class="btn btn-ghost" id="resetBtn">还原默认设置</button>
+  </div>
+</aside>
+
+<main>
+  <div class="preview-bar">
+    <div class="preview-title">
+      <span>候选框实时主题预览（所见即所得）</span>
+      <span id="previewMeta">Fluent Dark · 横排</span>
+    </div>
+    <div id="popupPreview" class="popup-preview">
+      <div class="popup-header">
+        <span id="prevPreedit">yong'Rust'xie'yi'ge'shu'ru'fa</span>
+        <span id="prevBadge" class="popup-badge">中 · En</span>
+      </div>
+      <div id="prevCands" class="popup-cands"></div>
+    </div>
+  </div>
+
+  <!-- 1. 外观与主题 -->
+  <section id="tab-theme" class="active">
+    <div class="card">
+      <h2>内置预设主题（点击即刻预览）</h2>
+      <div class="preset-grid" id="presetGrid"></div>
+    </div>
+    <div class="card">
+      <h2>布局、字体与自定义配色</h2>
+      <div class="row">
+        <div class="row-info">候选框排列方式</div>
+        <select id="theme_layout">
+          <option value="horizontal">横排 (Horizontal)</option>
+          <option value="vertical">竖排 (Vertical)</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-info">字体名称</div>
+        <input type="text" id="theme_font_family" />
+      </div>
+      <div class="row">
+        <div class="row-info">字号 (px)</div>
+        <input type="number" id="theme_font_size" min="11" max="28" step="0.5" />
+      </div>
+      <div class="row">
+        <div class="row-info">圆角半径 (px)</div>
+        <input type="number" id="theme_corner_radius" min="0" max="20" step="1" />
+      </div>
+      <div class="row">
+        <div class="row-info">自定义覆盖色<small>修改立即在上方预览，清除可恢复预设色</small></div>
+        <div style="display:flex;gap:12px;align-items:center;">
+          <label>背景 <input type="color" id="color_bg" /></label>
+          <label>高亮 <input type="color" id="color_hl" /></label>
+          <label>文字 <input type="color" id="color_tx" /></label>
+          <button class="btn btn-ghost" id="clearColorsBtn">清除覆盖</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. 常规与状态记忆 -->
+  <section id="tab-general">
+    <div class="card">
+      <h2>拼音设置</h2>
+      <div class="row">
+        <div class="row-info">自动拼音纠错<small>自动纠正快打常见误拼（如 zhognguo → 中国、fagn → 方、duei → 对）</small></div>
+        <label class="switch"><input type="checkbox" id="enable_auto_correct" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">超级简拼 / 全简混拼<small>如 nh → 你好、zgrm → 中国人民、wmen → 我们、zhguo → 中国</small></div>
+        <label class="switch"><input type="checkbox" id="enable_jianpin" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">中英混输<small>如 yongrustxie → 用 Rust 写、dakaivscode → 打开 VSCode</small></div>
+        <label class="switch"><input type="checkbox" id="enable_mixed_english" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">中英文之间自动插入空格<small>例如「用 Rust 写一个输入法」</small></div>
+        <label class="switch"><input type="checkbox" id="auto_space_cn_en" /><span class="slider"></span></label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>默认模式与状态记忆（根治切窗口乱跳中英文）</h2>
+      <div class="row">
+        <div class="row-info">中英文状态记忆范围<small>推荐「按窗口独立记忆」，切换窗口后严格还原该窗口上次状态</small></div>
+        <select id="state_scope">
+          <option value="per_window">按窗口独立记忆 (推荐)</option>
+          <option value="per_app">按应用程序记忆</option>
+          <option value="global">全局共享</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-info">选择输入法默认模式<small>未命中应用规则的新窗口初始语言</small></div>
+        <select id="default_language">
+          <option value="english">英语</option>
+          <option value="chinese">中文</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-info">中文输入时使用英文标点<small>可随时用快捷键（默认 Ctrl+.）切换</small></div>
+        <label class="switch"><input type="checkbox" id="default_punct_en" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">每页候选词数量<small>建议 5~7 个</small></div>
+        <input type="number" id="page_size" min="3" max="9" value="5" />
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>应用程序初始模式规则</h2>
+      <div id="appRulesList" class="kv-list"></div>
+      <div><button class="btn btn-ghost" id="addAppRuleBtn">+ 添加应用规则</button></div>
+    </div>
+  </section>
+
+  <!-- 3. 按键与导航 -->
+  <section id="tab-keymap">
+    <div class="card">
+      <h2>模式切换</h2>
+      <div class="row">
+        <div class="row-info">中/英文模式切换<small>支持多选，单按 Shift/Ctrl 绝不干扰组合键或 Shift+点击</small></div>
+        <div class="check-group">
+          <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl_space" /> Ctrl + 空格键</label>
+          <label class="check-item"><input type="checkbox" id="toggle_lang_shift" /> Shift</label>
+          <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl" /> Ctrl</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">全/半角切换<small>勾选后启用 Shift + 空格</small></div>
+        <label class="switch"><input type="checkbox" id="toggle_fullwidth_shift_space" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">中/英文标点切换<small>点击输入框直接按键可录制，默认 Ctrl+.（清空表示禁用）</small></div>
+        <input type="text" class="key-recorder" id="key_toggle_punctuation" />
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>候选字词导航（默认始终支持 PgUp / PgDn）</h2>
+      <div class="row">
+        <div class="row-info">翻页按键<small>仅在输入候选中生效，空闲时标点正常上屏</small></div>
+        <div class="check-group">
+          <label class="check-item"><input type="checkbox" id="page_comma_period" /> 逗号/句号 (, .)</label>
+          <label class="check-item" id="lbl_page_minus"><input type="checkbox" id="page_minus_equal" /> 减号/等号 (- =)</label>
+          <label class="check-item" id="lbl_page_brackets"><input type="checkbox" id="page_brackets" /> 左/右方括号 ([ ])</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">以词定字<small>分别上屏当前高亮词的「首字」和「尾字」（如 输入法 → 输 / 法）</small></div>
+        <select id="word_to_char_mode">
+          <option value="minus_equal">减号/等号 (- / =)</option>
+          <option value="brackets">左/右方括号 ([ / ])</option>
+          <option value="none">无</option>
+        </select>
+      </div>
+      <div class="row">
+        <div class="row-info">删除当前选中的误造词<small>默认 Ctrl+Delete</small></div>
+        <input type="text" class="key-recorder" id="key_delete_candidate" />
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. 模糊音规则 -->
+  <section id="tab-fuzzy">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <h2>模糊拼音规则（带微小惩罚权重，精确拼音永远优先）</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-ghost dialect-btn" data-dialect="chuanyu">川渝</button>
+          <button class="btn btn-ghost dialect-btn" data-dialect="lianghu">两湖</button>
+          <button class="btn btn-ghost dialect-btn" data-dialect="jiangzhe">江浙沪</button>
+          <button class="btn btn-ghost dialect-btn" data-dialect="guangdong">广东</button>
+          <button class="btn btn-ghost dialect-btn" data-dialect="mintai">闽台</button>
+          <button class="btn btn-ghost" id="fuzzyCommonBtn">常用</button>
+          <button class="btn btn-ghost" id="fuzzyClearBtn">全部关闭</button>
+        </div>
+      </div>
+      <div class="pill-grid" id="fuzzyGrid"></div>
+    </div>
+  </section>
+
+  <!-- 5. 词库与自学习 -->
+  <section id="tab-lexicon">
+    <div class="card">
+      <h2>动态排名与自学习</h2>
+      <div class="row">
+        <div class="row-info">动态词频调整<small>根据个人选词频率与近因动态优化候选排序</small></div>
+        <label class="switch"><input type="checkbox" id="enable_dynamic_rank" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">自学习<small>自动记忆常用词组与上下文搭配；刚上屏立即按 Backspace 自动撤销本次学习（本地 UTF-8 TSV）</small></div>
+        <label class="switch"><input type="checkbox" id="enable_self_learning" /><span class="slider"></span></label>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:4px;">
+        <button class="btn btn-ghost" id="exportDictBtn">导出自学习词汇</button>
+        <button class="btn btn-ghost" id="importDictBtn">导入自学习词汇</button>
+        <input type="file" id="importFileInput" accept=".tsv,.txt" style="display:none;" />
+        <button class="btn btn-danger" id="clearHistoryBtn">清除输入历史记录</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <h2>自学习词库 &amp; 屏蔽词管理</h2>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="text" id="udSearchInput" placeholder="搜索词条或拼音..." style="width:160px;" />
+          <button class="btn btn-ghost" id="udTabLearned">已学习 (<span id="udLearnedCount">0</span>)</button>
+          <button class="btn btn-ghost" id="udTabDeleted">已屏蔽 (<span id="udDeletedCount">0</span>)</button>
+          <button class="btn btn-ghost" id="udRefreshBtn">刷新</button>
+        </div>
+      </div>
+      <div id="userDictTable" style="max-height:210px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:4px;font-size:12.5px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>用户自定义短语（普通拼音下直接输入编码即置顶候选）</h2>
+      <div id="customPhrasesList" class="kv-list"></div>
+      <div><button class="btn btn-ghost" id="addPhraseBtn">+ 添加自定义短语</button></div>
+    </div>
+  </section>
+
+  <!-- 6. 高级与 V 模式 -->
+  <section id="tab-advanced">
+    <div class="card">
+      <h2>V 模式输入</h2>
+      <div class="row">
+        <div class="row-info">启用 V 模式<small>输入中文数字/金融大写金额、日期时间、表达式求值与符号</small></div>
+        <label class="switch"><input type="checkbox" id="enable_vmode" /><span class="slider"></span></label>
+      </div>
+      <p style="color:var(--muted);line-height:1.7;font-size:13px;">
+        • <code>v1234.56</code> → 一千二百三十四点五六 / 壹仟贰佰叁拾肆元伍角陆分<br />
+        • <code>v(12+34)*5</code> → 230 / (12+34)*5=230<br />
+        • <code>vrq</code> / <code>vsj</code> / <code>vxq</code> / <code>v2026n12y26r</code> → 日期、时间、星期<br />
+        • <code>vfh</code> / <code>vxl</code> / <code>vjt</code> / <code>vdw</code> → 常用符号、希腊字母、箭头、单位
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>V 模式自定义短语（输入 v + 触发词）</h2>
+      <div id="snippetsList" class="kv-list"></div>
+      <div><button class="btn btn-ghost" id="addSnippetBtn">+ 添加 V 模式短语</button></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast">配置已保存</div>
+
+<script>
+const FUZZY_KEYS = [
+  ["z_zh", "z / zh"], ["c_ch", "c / ch"], ["s_sh", "s / sh"],
+  ["l_n", "l / n"], ["f_h", "f / h"], ["r_l", "r / l"],
+  ["an_ang", "an / ang"], ["en_eng", "en / eng"], ["in_ing", "in / ing"],
+  ["ian_iang", "ian / iang"], ["uan_uang", "uan / uang"]
+];
+
+let state = null;
+
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll("section").forEach(s => s.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+function showToast(msg, ok = true) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.background = ok ? "var(--ok)" : "var(--danger)";
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 2400);
+}
+
+function postNative(msg) {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(msg);
+  }
+}
+
+function renderFuzzy() {
+  const grid = document.getElementById("fuzzyGrid");
+  grid.innerHTML = "";
+  FUZZY_KEYS.forEach(([k, label]) => {
+    const on = !!state.fuzzy[k];
+    const div = document.createElement("div");
+    div.className = "pill" + (on ? " on" : "");
+    div.innerHTML = `<span>${label}</span><span>${on ? "开" : "关"}</span>`;
+    div.onclick = () => { state.fuzzy[k] = !state.fuzzy[k]; renderFuzzy(); };
+    grid.appendChild(div);
+  });
+}
+
+function renderPresets() {
+  const grid = document.getElementById("presetGrid");
+  grid.innerHTML = "";
+  state.presets.forEach(p => {
+    const card = document.createElement("div");
+    card.className = "preset-card" + (state.theme.preset === p.id ? " selected" : "");
+    card.style.background = p.bg;
+    card.style.color = p.text;
+    card.innerHTML = `
+      <div style="font-weight:600;">${p.name}</div>
+      <div class="preset-swatches">
+        <span class="swatch" style="background:${p.highlight_bg}"></span>
+        <span class="swatch" style="background:${p.preedit}"></span>
+        <span class="swatch" style="background:${p.badge_text}"></span>
+      </div>`;
+    card.onclick = () => {
+      state.theme.preset = p.id;
+      state.theme.custom_background = "";
+      state.theme.custom_highlight_bg = "";
+      state.theme.custom_text = "";
+      syncThemeInputs();
+      renderPresets();
+      updatePreview();
+    };
+    grid.appendChild(card);
+  });
+}
+
+function renderAppRules() {
+  const box = document.getElementById("appRulesList");
+  box.innerHTML = "";
+  Object.entries(state.app_rules).forEach(([app, mode]) => {
+    const row = document.createElement("div");
+    row.className = "kv-row";
+    row.innerHTML = `
+      <input type="text" value="${app}" placeholder="如 code.exe" />
+      <select style="min-width:110px;">
+        <option value="en" ${mode === "en" ? "selected" : ""}>默认英文</option>
+        <option value="zh" ${mode !== "en" ? "selected" : ""}>默认中文</option>
+      </select>
+      <button class="btn btn-ghost">删除</button>`;
+    const inp = row.querySelector("input");
+    const sel = row.querySelector("select");
+    row.querySelector("button").onclick = () => { delete state.app_rules[app]; renderAppRules(); };
+    inp.onchange = () => {
+      const nv = inp.value.trim().toLowerCase();
+      delete state.app_rules[app];
+      if (nv) state.app_rules[nv] = sel.value;
+      renderAppRules();
+    };
+    sel.onchange = () => { state.app_rules[app] = sel.value; };
+    box.appendChild(row);
+  });
+}
+
+function renderKvEditor(boxId, mapObj, kPlaceholder, vPlaceholder) {
+  const box = document.getElementById(boxId);
+  box.innerHTML = "";
+  Object.entries(mapObj).forEach(([k, v]) => {
+    const row = document.createElement("div");
+    row.className = "kv-row";
+    row.innerHTML = `
+      <input type="text" value="${k}" placeholder="${kPlaceholder}" style="max-width:170px;" />
+      <input type="text" value="${v}" placeholder="${vPlaceholder}" />
+      <button class="btn btn-ghost">删除</button>`;
+    const [kinp, vinp] = row.querySelectorAll("input");
+    row.querySelector("button").onclick = () => { delete mapObj[k]; renderKvEditor(boxId, mapObj, kPlaceholder, vPlaceholder); };
+    kinp.onchange = () => {
+      const nk = kinp.value.trim().toLowerCase();
+      delete mapObj[k];
+      if (nk) mapObj[nk] = vinp.value;
+      renderKvEditor(boxId, mapObj, kPlaceholder, vPlaceholder);
+    };
+    vinp.onchange = () => { mapObj[k] = vinp.value; };
+    box.appendChild(row);
+  });
+}
+
+function syncPagingMutex() {
+  const wtc = state.keymap.word_to_char_mode;
+  const lblMinus = document.getElementById("lbl_page_minus");
+  const chkMinus = document.getElementById("page_minus_equal");
+  const lblBr = document.getElementById("lbl_page_brackets");
+  const chkBr = document.getElementById("page_brackets");
+
+  if (wtc === "minus_equal") {
+    state.keymap.page_minus_equal = false;
+    chkMinus.checked = false;
+    lblMinus.classList.add("disabled");
+  } else {
+    lblMinus.classList.remove("disabled");
+  }
+  if (wtc === "brackets") {
+    state.keymap.page_brackets = false;
+    chkBr.checked = false;
+    lblBr.classList.add("disabled");
+  } else {
+    lblBr.classList.remove("disabled");
+  }
+}
+
+function currentPresetObj() {
+  return state.presets.find(p => p.id === state.theme.preset) || state.presets[0];
+}
+
+function syncThemeInputs() {
+  const p = currentPresetObj();
+  document.getElementById("theme_layout").value = state.theme.layout;
+  document.getElementById("theme_font_family").value = state.theme.font_family;
+  document.getElementById("theme_font_size").value = state.theme.font_size;
+  document.getElementById("theme_corner_radius").value = state.theme.corner_radius;
+  document.getElementById("color_bg").value = (state.theme.custom_background || p.bg).slice(0, 7);
+  document.getElementById("color_hl").value = (state.theme.custom_highlight_bg || p.highlight_bg).slice(0, 7);
+  document.getElementById("color_tx").value = (state.theme.custom_text || p.text).slice(0, 7);
+}
+
+function updatePreview() {
+  const p = currentPresetObj();
+  const bg = state.theme.custom_background || p.bg;
+  const hl = state.theme.custom_highlight_bg || p.highlight_bg;
+  const tx = state.theme.custom_text || p.text;
+  const box = document.getElementById("popupPreview");
+  box.style.background = bg;
+  box.style.borderColor = p.border;
+  box.style.color = tx;
+  box.style.borderRadius = state.theme.corner_radius + "px";
+  box.style.fontFamily = state.theme.font_family;
+  box.style.fontSize = state.theme.font_size + "px";
+
+  const pre = document.getElementById("prevPreedit");
+  pre.style.color = p.preedit;
+  pre.style.fontSize = Math.max(11, state.theme.font_size * 0.84) + "px";
+
+  const badge = document.getElementById("prevBadge");
+  badge.style.background = p.badge_bg;
+  badge.style.color = p.badge_text;
+  badge.textContent = `中 · ${state.default_punctuation === "english" ? "En" : "中标"}`;
+
+  const candsEl = document.getElementById("prevCands");
+  candsEl.className = "popup-cands" + (state.theme.layout === "vertical" ? " vertical" : "");
+  const samples = [
+    ["1", "用 Rust 写一个输入法", ""],
+    ["2", "用 Rust 写", ""],
+    ["3", "壹仟贰佰元整", "大写金额"],
+    ["4", "打开 VSCode", "EN"],
+    ["5", "用", ""]
+  ].slice(0, state.page_size);
+
+  candsEl.innerHTML = samples.map(([idx, text, cmt], i) => {
+    const active = i === 0;
+    const style = active ? `background:${hl};color:${p.highlight_text};` : `color:${tx};`;
+    const cmtHtml = cmt ? `<span class="cand-comment" style="color:${active ? p.highlight_text : p.comment}">${cmt}</span>` : "";
+    return `<div class="cand-item" style="${style}"><span>${idx}.</span><span>${text}</span>${cmtHtml}</div>`;
+  }).join("");
+
+  document.getElementById("previewMeta").textContent =
+    `${p.name} · ${state.theme.layout === "vertical" ? "竖排" : "横排"} · ${state.theme.font_size}px`;
+}
+
+function hydrateUI() {
+  document.getElementById("state_scope").value = state.state_scope;
+  document.getElementById("default_language").value = state.default_language;
+  document.getElementById("default_punct_en").checked = state.default_punctuation === "english";
+  document.getElementById("page_size").value = state.page_size;
+
+  document.getElementById("enable_auto_correct").checked = state.enable_auto_correct;
+  document.getElementById("enable_jianpin").checked = state.enable_jianpin;
+  document.getElementById("enable_mixed_english").checked = state.enable_mixed_english;
+  document.getElementById("auto_space_cn_en").checked = state.auto_space_cn_en;
+  document.getElementById("enable_dynamic_rank").checked = state.enable_dynamic_rank;
+  document.getElementById("enable_self_learning").checked = state.enable_self_learning;
+  document.getElementById("enable_vmode").checked = state.enable_vmode;
+
+  document.getElementById("toggle_lang_ctrl_space").checked = state.keymap.toggle_lang_ctrl_space;
+  document.getElementById("toggle_lang_shift").checked = state.keymap.toggle_lang_shift;
+  document.getElementById("toggle_lang_ctrl").checked = state.keymap.toggle_lang_ctrl;
+  document.getElementById("toggle_fullwidth_shift_space").checked = state.keymap.toggle_fullwidth_shift_space;
+  document.getElementById("key_toggle_punctuation").value = state.keymap.toggle_punctuation;
+  document.getElementById("page_comma_period").checked = state.keymap.page_comma_period;
+  document.getElementById("page_minus_equal").checked = state.keymap.page_minus_equal;
+  document.getElementById("page_brackets").checked = state.keymap.page_brackets;
+  document.getElementById("word_to_char_mode").value = state.keymap.word_to_char_mode;
+  document.getElementById("key_delete_candidate").value = state.keymap.delete_candidate;
+  syncPagingMutex();
+
+  renderFuzzy();
+  renderPresets();
+  syncThemeInputs();
+  renderAppRules();
+  renderKvEditor("customPhrasesList", state.custom_phrases, "拼音编码 (如 mymail)", "短语内容");
+  renderKvEditor("snippetsList", state.vmode_snippets, "触发词 (不含 v)", "展开内容");
+  updatePreview();
+}
+
+function collectToToml() {
+  const esc = s => String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  let lines = [
+    "[general]",
+    `state_scope = "${state.state_scope}"`,
+    `default_language = "${state.default_language}"`,
+    `default_punctuation = "${state.default_punctuation}"`,
+    `page_size = ${state.page_size}`,
+    "",
+    "[pinyin]",
+    `enable_jianpin = ${state.enable_jianpin}`,
+    `enable_mixed_english = ${state.enable_mixed_english}`,
+    `enable_auto_correct = ${state.enable_auto_correct}`,
+    `auto_space_cn_en = ${state.auto_space_cn_en}`,
+    `enable_dynamic_rank = ${state.enable_dynamic_rank}`,
+    `enable_self_learning = ${state.enable_self_learning}`,
+    `enable_vmode = ${state.enable_vmode}`,
+    "",
+    "[fuzzy]",
+    ...FUZZY_KEYS.map(([k]) => `${k} = ${!!state.fuzzy[k]}`),
+    "",
+    "[keymap]",
+    `toggle_punctuation = "${esc(state.keymap.toggle_punctuation)}"`,
+    `toggle_lang_ctrl_space = ${state.keymap.toggle_lang_ctrl_space}`,
+    `toggle_lang_shift = ${state.keymap.toggle_lang_shift}`,
+    `toggle_lang_ctrl = ${state.keymap.toggle_lang_ctrl}`,
+    `toggle_fullwidth_shift_space = ${state.keymap.toggle_fullwidth_shift_space}`,
+    `page_comma_period = ${state.keymap.page_comma_period}`,
+    `page_minus_equal = ${state.keymap.page_minus_equal}`,
+    `page_brackets = ${state.keymap.page_brackets}`,
+    `word_to_char_mode = "${esc(state.keymap.word_to_char_mode)}"`,
+    `delete_candidate = "${esc(state.keymap.delete_candidate)}"`,
+    "",
+    "[theme]",
+    `preset = "${esc(state.theme.preset)}"`,
+    `layout = "${state.theme.layout}"`,
+    `font_family = "${esc(state.theme.font_family)}"`,
+    `font_size = ${Number(state.theme.font_size).toFixed(1)}`,
+    `corner_radius = ${Number(state.theme.corner_radius).toFixed(1)}`
+  ];
+  if (state.theme.custom_background) lines.push(`custom_background = "${esc(state.theme.custom_background)}"`);
+  if (state.theme.custom_highlight_bg) lines.push(`custom_highlight_bg = "${esc(state.theme.custom_highlight_bg)}"`);
+  if (state.theme.custom_text) lines.push(`custom_text = "${esc(state.theme.custom_text)}"`);
+  lines.push("", "[app_rules]");
+  Object.entries(state.app_rules).forEach(([k, v]) => lines.push(`"${esc(k)}" = "${esc(v)}"`));
+  lines.push("", "[custom_phrases]");
+  Object.entries(state.custom_phrases).forEach(([k, v]) => lines.push(`"${esc(k)}" = "${esc(v)}"`));
+  lines.push("", "[vmode_snippets]");
+  Object.entries(state.vmode_snippets).forEach(([k, v]) => lines.push(`"${esc(k)}" = "${esc(v)}"`));
+  return lines.join("\n") + "\n";
+}
+
+// Event bindings
+["state_scope", "default_language"].forEach(id => {
+  document.getElementById(id).onchange = e => { state[id] = e.target.value; updatePreview(); };
+});
+document.getElementById("default_punct_en").onchange = e => {
+  state.default_punctuation = e.target.checked ? "english" : "chinese";
+  updatePreview();
+};
+document.getElementById("page_size").oninput = e => {
+  state.page_size = Math.max(3, Math.min(9, parseInt(e.target.value || "5", 10)));
+  updatePreview();
+};
+[
+  "enable_auto_correct", "enable_jianpin", "enable_mixed_english",
+  "auto_space_cn_en", "enable_dynamic_rank", "enable_self_learning", "enable_vmode"
+].forEach(id => {
+  document.getElementById(id).onchange = e => { state[id] = e.target.checked; };
+});
+[
+  "toggle_lang_ctrl_space", "toggle_lang_shift", "toggle_lang_ctrl",
+  "toggle_fullwidth_shift_space", "page_comma_period", "page_minus_equal", "page_brackets"
+].forEach(id => {
+  document.getElementById(id).onchange = e => { state.keymap[id] = e.target.checked; };
+});
+document.getElementById("word_to_char_mode").onchange = e => {
+  state.keymap.word_to_char_mode = e.target.value;
+  syncPagingMutex();
+};
+document.getElementById("fuzzyCommonBtn").onclick = () => {
+  ["z_zh","c_ch","s_sh","l_n","an_ang","en_eng","in_ing","ian_iang","uan_uang"].forEach(k => state.fuzzy[k] = true);
+  renderFuzzy();
+};
+document.getElementById("fuzzyClearBtn").onclick = () => {
+  FUZZY_KEYS.forEach(([k]) => state.fuzzy[k] = false);
+  renderFuzzy();
+};
+document.querySelectorAll(".key-recorder").forEach(inp => {
+  const field = inp.id.replace("key_", "");
+  inp.oninput = () => { state.keymap[field] = inp.value; };
+  inp.onkeydown = e => {
+    if (["Control","Shift","Alt","Meta"].includes(e.key)) return;
+    if (e.key === "Backspace" && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+      inp.value = "";
+      state.keymap[field] = "";
+      return;
+    }
+    e.preventDefault();
+    const parts = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.shiftKey) parts.push("Shift");
+    if (e.altKey) parts.push("Alt");
+    if (e.metaKey) parts.push("Meta");
+    let key = e.key === " " ? "Space" : e.key;
+    parts.push(key);
+    const val = parts.join("+");
+    inp.value = val;
+    state.keymap[field] = val;
+  };
+});
+document.getElementById("theme_layout").onchange = e => { state.theme.layout = e.target.value; updatePreview(); };
+document.getElementById("theme_font_family").oninput = e => { state.theme.font_family = e.target.value; updatePreview(); };
+document.getElementById("theme_font_size").oninput = e => { state.theme.font_size = parseFloat(e.target.value || "16"); updatePreview(); };
+document.getElementById("theme_corner_radius").oninput = e => { state.theme.corner_radius = parseFloat(e.target.value || "10"); updatePreview(); };
+document.getElementById("color_bg").oninput = e => { state.theme.custom_background = e.target.value.toUpperCase(); updatePreview(); };
+document.getElementById("color_hl").oninput = e => { state.theme.custom_highlight_bg = e.target.value.toUpperCase(); updatePreview(); };
+document.getElementById("color_tx").oninput = e => { state.theme.custom_text = e.target.value.toUpperCase(); updatePreview(); };
+document.getElementById("clearColorsBtn").onclick = () => {
+  state.theme.custom_background = "";
+  state.theme.custom_highlight_bg = "";
+  state.theme.custom_text = "";
+  syncThemeInputs();
+  updatePreview();
+};
+document.getElementById("addAppRuleBtn").onclick = () => { state.app_rules["newapp.exe"] = "en"; renderAppRules(); };
+document.getElementById("addPhraseBtn").onclick = () => {
+  state.custom_phrases["code"] = "自定义短语";
+  renderKvEditor("customPhrasesList", state.custom_phrases, "拼音编码 (如 mymail)", "短语内容");
+};
+document.getElementById("addSnippetBtn").onclick = () => {
+  state.vmode_snippets["tag"] = "示例内容";
+  renderKvEditor("snippetsList", state.vmode_snippets, "触发词 (不含 v)", "展开内容");
+};
+
+const DIALECT_PRESETS = {
+  chuanyu: ["z_zh", "c_ch", "s_sh", "l_n", "f_h", "en_eng", "in_ing"],
+  lianghu: ["z_zh", "c_ch", "s_sh", "l_n", "f_h", "r_l", "en_eng", "in_ing"],
+  jiangzhe: ["z_zh", "c_ch", "s_sh", "an_ang", "en_eng", "in_ing"],
+  guangdong: ["z_zh", "c_ch", "s_sh", "l_n", "en_eng", "in_ing"],
+  mintai: ["z_zh", "c_ch", "s_sh", "f_h", "en_eng", "in_ing"],
+};
+
+document.querySelectorAll(".dialect-btn").forEach(btn => {
+  btn.onclick = () => {
+    const keys = DIALECT_PRESETS[btn.dataset.dialect] || [];
+    FUZZY_KEYS.forEach(([k]) => { state.fuzzy[k] = keys.includes(k); });
+    renderFuzzy();
+    showToast(`已应用「${btn.textContent}」方言模糊音预设（点击保存并应用生效）`, true);
+  };
+});
+
+let userDictData = { learned: [], deleted: [] };
+let userDictView = "learned";
+
+function renderUserDictTable() {
+  document.getElementById("udLearnedCount").textContent = userDictData.learned.length;
+  document.getElementById("udDeletedCount").textContent = userDictData.deleted.length;
+  document.getElementById("udTabLearned").style.borderColor = userDictView === "learned" ? "var(--accent)" : "";
+  document.getElementById("udTabDeleted").style.borderColor = userDictView === "deleted" ? "var(--accent)" : "";
+
+  const q = (document.getElementById("udSearchInput").value || "").trim().toLowerCase();
+  const list = (userDictView === "learned" ? userDictData.learned : userDictData.deleted)
+    .filter(item => !q || item.text.toLowerCase().includes(q) || item.pinyin.toLowerCase().includes(q));
+
+  const box = document.getElementById("userDictTable");
+  box.innerHTML = "";
+  if (list.length === 0) {
+    box.innerHTML = `<div style="color:var(--muted);padding:12px;text-align:center;">${q ? "无匹配词条" : (userDictView === "learned" ? "暂无自学习词条，正常打字后会自动记录" : "暂无屏蔽词条（打字时按 Ctrl+Delete 可屏蔽误造词）")}</div>`;
+    return;
+  }
+  list.slice(0, 120).forEach(item => {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 6px;border-radius:6px;background:rgba(255,255,255,0.02);gap:8px;";
+    const meta = userDictView === "learned" ? ` · ${item.count}次` : " · 已屏蔽";
+    row.innerHTML = `<div style="display:flex;gap:10px;align-items:baseline;min-width:0;"><strong style="color:var(--text);">${item.text}</strong><span style="color:var(--muted);font-family:monospace;">${item.pinyin}${meta}</span></div><button class="btn btn-ghost" style="padding:3px 10px;font-size:12px;">${userDictView === "learned" ? "删除" : "恢复"}</button>`;
+    row.querySelector("button").onclick = () => {
+      const cmd = userDictView === "learned" ? "DEL_LEARNED:" : "RESTORE_DELETED:";
+      postNative(cmd + item.pinyin + "\t" + item.text);
+    };
+    box.appendChild(row);
+  });
+}
+
+document.getElementById("udTabLearned").onclick = () => { userDictView = "learned"; renderUserDictTable(); };
+document.getElementById("udTabDeleted").onclick = () => { userDictView = "deleted"; renderUserDictTable(); };
+document.getElementById("udSearchInput").oninput = renderUserDictTable;
+document.getElementById("udRefreshBtn").onclick = () => postNative("LIST_USER_DICT");
+
+document.getElementById("exportDictBtn").onclick = () => postNative("EXPORT_USER_DICT");
+document.getElementById("importDictBtn").onclick = () => document.getElementById("importFileInput").click();
+document.getElementById("importFileInput").onchange = e => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => postNative("IMPORT_USER_DICT:" + String(reader.result || ""));
+  reader.readAsText(file, "utf-8");
+  e.target.value = "";
+};
+document.getElementById("clearHistoryBtn").onclick = () => {
+  if (confirm("确定清除全部自学习词库与输入历史记录吗？")) {
+    postNative("CLEAR_HISTORY");
+    postNative("LIST_USER_DICT");
+  }
+};
+
+document.getElementById("saveBtn").onclick = () => postNative("SAVE:" + collectToToml());
+document.getElementById("resetBtn").onclick = () => postNative("RESET");
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener("message", ev => {
+    const raw = String(ev.data || "");
+    if (raw.startsWith("CONFIG:")) {
+      state = JSON.parse(raw.slice(7));
+      hydrateUI();
+      postNative("LIST_USER_DICT");
+    } else if (raw.startsWith("USERDICT:")) {
+      userDictData = JSON.parse(raw.slice(9));
+      renderUserDictTable();
+    } else if (raw.startsWith("SAVED:")) {
+      const notified = raw[6] === "1";
+      state = JSON.parse(raw.slice(8));
+      hydrateUI();
+      showToast(notified ? "配置已保存，并经 Named Pipe 热应用！" : "配置已保存到 config.toml");
+    } else if (raw.startsWith("RESET:")) {
+      state = JSON.parse(raw.slice(8));
+      hydrateUI();
+      showToast("已还原默认设置");
+    } else if (raw.startsWith("INFO:")) {
+      showToast(raw.slice(5), true);
+      postNative("LIST_USER_DICT");
+    } else if (raw.startsWith("ERROR:")) {
+      showToast("操作失败: " + raw.slice(6), false);
+    }
+  });
+  postNative("LOAD");
+}
+</script>
+</body>
+</html>
