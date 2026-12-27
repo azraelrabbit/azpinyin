@@ -1,5 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod setup_sign;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,29 @@ const INDEX_HTML: &str = include_str!("ui.html");
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+
+    #[cfg(windows)]
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "--setup-stop" => {
+                setup_sign::graceful_stop_daemon();
+                return;
+            }
+            "--setup-sign" => {
+                if let Err(e) = setup_sign::setup_sign_files(&args[1..]) {
+                    eprintln!("setup-sign error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--setup-cleanup-certs" => {
+                setup_sign::cleanup_local_certs();
+                return;
+            }
+            _ => {}
+        }
+    }
+
     let mut config_path = resolve_config_path();
     let mut bridge_mode = false;
     let mut i = 0;

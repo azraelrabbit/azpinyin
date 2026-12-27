@@ -821,26 +821,36 @@ fn emit_matches_for_stack(
             6
         };
 
-        // User dictionary entries first
+        // User dictionary entries: only emit standalone OOV user phrases here (known lexicon words
+        // receive `extra_user` boost on top of their real frequency right below).
+        let lex_ids = lex.lookup_pinyin(py_key);
         let user_hits = user_dict.lookup(py_key);
         for u in user_hits.iter().take(4) {
             if user_dict.is_deleted(py_key, &u.text) {
                 continue;
             }
+            let in_lex = lex_ids
+                .iter()
+                .take(max_take)
+                .any(|id| lex.word(id).text == u.text);
+            if in_lex {
+                continue;
+            }
             reachable[next_pos] = true;
+            let oov_base = if syl_count == 1 { -5.2 } else { -4.0 };
             out.push(WordSpan {
                 next_pos,
                 text: u.text.clone(),
                 pinyin: py_key.to_string(),
                 display_seg: py_key.to_string(),
                 word_id: None,
-                base_score: -3.2 + user_dict.phrase_bonus(u, now_ts) + cohesion_bonus + total_penalty,
+                base_score: oov_base + user_dict.phrase_bonus(u, now_ts) + cohesion_bonus + total_penalty,
                 is_english: false,
             });
         }
 
         // System lexicon entries
-        for id in lex.lookup_pinyin(py_key).iter().take(max_take) {
+        for id in lex_ids.iter().take(max_take) {
             let entry = lex.word(id);
             if user_dict.is_deleted(py_key, entry.text) {
                 continue;

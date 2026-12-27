@@ -49,6 +49,34 @@ mod tests {
     }
 
     #[test]
+    fn user_dict_rejects_and_sanitizes_corrupted_mixed_en_entries() {
+        let mut ud = UserDict::new();
+        ud.record_commit("哦 paw", "o", Some("OPasDJ 佛啊 JSdo"), 1_700_000_000);
+        ud.record_commit("用 Rust 写", "yong'xie", None, 1_700_000_000);
+        ud.record_commit("安装包", "an'zhuang'bao", Some("下载"), 1_700_000_000);
+        assert!(ud.lookup("o").is_empty());
+        assert!(ud.lookup("yong'xie").is_empty());
+        assert_eq!(ud.lookup("an'zhuang'bao").len(), 1);
+        assert_eq!(ud.bigram_bonus("OPasDJ 佛啊 JSdo", "哦 paw"), 0.0);
+        assert!(ud.bigram_bonus("下载", "安装包") > 0.0);
+
+        let path = std::env::temp_dir().join("azpinyin_test_sanitize_userdict.tsv");
+        std::fs::write(
+            &path,
+            "# azpinyin user dict v1\nP\t哦 paw\to\t3\t1700000000\nP\t安装包\tan'zhuang'bao\t2\t1700000000\nB\tOPasDJ 佛啊 JSdo\t哦 paw\t1\nB\t下载\t安装包\t2\n",
+        )
+        .expect("write dirty tsv");
+        let loaded = UserDict::load_tsv(&path).expect("load sanitized");
+        assert!(loaded.lookup("o").is_empty());
+        assert_eq!(loaded.lookup("an'zhuang'bao").len(), 1);
+        assert_eq!(loaded.bigram_bonus("OPasDJ 佛啊 JSdo", "哦 paw"), 0.0);
+        assert!(loaded.bigram_bonus("下载", "安装包") > 0.0);
+        let rewritten = std::fs::read_to_string(&path).expect("read rewritten");
+        assert!(!rewritten.contains("paw"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn sogou_scel_binary_parser_imports_words() {
         // Construct a minimal valid Sogou .scel binary image in memory
         let mut buf = vec![0u8; 0x2628];

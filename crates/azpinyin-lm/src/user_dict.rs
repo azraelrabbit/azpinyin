@@ -23,6 +23,44 @@ pub struct UserDict {
     deleted: HashSet<(String, String)>,
 }
 
+fn is_cjk_ideograph(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x30000..=0x3134F
+    )
+}
+
+/// Only pure CJK phrases whose character count strictly matches the syllable count in `norm_py`
+/// (and `<= 16` chars) may enter or load into the self-learning dictionary.
+/// Prevents mixed CN+EN / gibberish strings (e.g. `o -> 哦 paw`) from polluting pinyin keys.
+pub fn is_valid_learned_phrase(text: &str, norm_py: &str) -> bool {
+    if text.is_empty() || norm_py.is_empty() {
+        return false;
+    }
+    let char_count = text.chars().count();
+    if char_count == 0 || char_count > 16 {
+        return false;
+    }
+    if !text.chars().all(is_cjk_ideograph) {
+        return false;
+    }
+    let syl_count = norm_py.split('\'').filter(|s| !s.is_empty()).count();
+    char_count == syl_count
+}
+
+fn is_valid_bigram_token(text: &str) -> bool {
+    let char_count = text.chars().count();
+    char_count > 0 && char_count <= 16 && text.chars().all(is_cjk_ideograph)
+}
+
 impl UserDict {
     pub fn new() -> Self {
         Self::default()
@@ -36,7 +74,7 @@ impl UserDict {
         now_ts: u64,
     ) {
         let norm_py = Lexicon::normalize_pinyin_key(pinyin);
-        if !text.is_empty() && !norm_py.is_empty() {
+        if is_valid_learned_phrase(text, &norm_py) {
             self.deleted.remove(&(norm_py.clone(), text.to_string()));
             let bucket = self.phrases.entry(norm_py.clone()).or_default();
             if let Some(existing) = bucket.iter_mut().find(|e| e.text == text) {
@@ -58,7 +96,7 @@ impl UserDict {
         }
 
         if let Some(prev) = prev_text {
-            if !prev.is_empty() && !text.is_empty() {
+            if is_valid_bigram_token(prev) && is_valid_bigram_token(text) {
                 let entry = self
                     .bigrams
                     .entry((prev.to_string(), text.to_string()))
@@ -208,6 +246,7 @@ impl UserDict {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let mut dict = Self::new();
+        let mut sanitized_any = false;
         for line in reader.lines() {
             let line = line?;
             let line = line.trim();
@@ -220,17 +259,25 @@ impl UserDict {
                     let count = count.parse::<u32>().unwrap_or(1);
                     let ts = ts.parse::<u64>().unwrap_or(0);
                     let norm_py = Lexicon::normalize_pinyin_key(py);
-                    dict.phrases.entry(norm_py.clone()).or_default().push(UserEntry {
-                        text: (*text).to_string(),
-                        pinyin: norm_py,
-                        count,
-                        last_used_ts: ts,
-                    });
+                    if is_valid_learned_phrase(text, &norm_py) {
+                        dict.phrases.entry(norm_py.clone()).or_default().push(UserEntry {
+                            text: (*text).to_string(),
+                            pinyin: norm_py,
+                            count,
+                            last_used_ts: ts,
+                        });
+                    } else {
+                        sanitized_any = true;
+                    }
                 }
                 ["B", prev, next, count] => {
                     let count = count.parse::<u32>().unwrap_or(1);
-                    dict.bigrams
-                        .insert(((*prev).to_string(), (*next).to_string()), count);
+                    if is_valid_bigram_token(prev) && is_valid_bigram_token(next) {
+                        dict.bigrams
+                            .insert(((*prev).to_string(), (*next).to_string()), count);
+                    } else {
+                        sanitized_any = true;
+                    }
                 }
                 ["D", py, text] => {
                     let norm_py = Lexicon::normalize_pinyin_key(py);
@@ -238,6 +285,16 @@ impl UserDict {
                 }
                 _ => {}
             }
+        }
+        for bucket in dict.phrases.values_mut() {
+            bucket.sort_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| b.last_used_ts.cmp(&a.last_used_ts))
+            });
+        }
+        if sanitized_any {
+            let _ = dict.save_tsv(path);
         }
         Ok(dict)
     }

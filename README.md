@@ -102,9 +102,29 @@ cargo run -p azpinyin-dict-builder -- --seed \
 
 ---
 
-## Windows 一键安装与卸载
+## Windows 安装包制作与安装 / 卸载
 
-> 安装前请确保已在根目录编译好 `target\debug\` 产物（`azpinyin-daemon.exe`、`azpinyin-settings.exe`、`azpinyin_tsf.dll`）及 `data\azpinyin.azdict`。
+### 1. 正规图形安装包（推荐给最终用户）
+
+项目提供零 PowerShell 依赖的 **NSIS 64 位中文图形安装包**（支持 UAC 提权、LZMA Solid 压缩、开始菜单置顶 `uiAccess` 原生 CryptoAPI 自签与自动回退、UWP/LPAC 权限、Windows「设置 → 应用」标准卸载项与重启清理锁定 DLL）：
+
+```powershell
+# 生成精简离线安装包（内置程序 + 209 万词典，.gram 可在设置中心一键下载）
+# 产物：dist\azpinyin-Setup-0.1.0-x64.exe
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1
+
+# 如需附带 366 MB 万象 .gram 生成全量离线安装包：
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -IncludeGram
+
+# 如需 LTO + strip 全量发布优化编译：
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Release
+```
+
+双击生成的 `azpinyin-Setup-0.1.0-x64.exe` 按中文向导完成安装，安装后按 **`Win + Space`** 切换到 **azpinyin 中文拼音**；卸载可直接从 **Windows 设置 → 应用 → 已安装的应用** 或开始菜单「卸载 azpinyin」完成（默认询问是否保留个人配置与自学习词库）。
+
+### 2. 开发期命令行快速部署 / 卸载
+
+> 供本地开发调试使用，安装前请确保已编译 `target\debug\` 产物及 `data\azpinyin.azdict`。
 
 以**管理员身份**打开 PowerShell：
 
