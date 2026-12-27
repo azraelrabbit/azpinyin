@@ -77,8 +77,20 @@ done
 
 echo "=== [4/7] 编译原生 Swift IMKit 输入法 (AzPinyin.app) ==="
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/zh-Hans.lproj" "$APP_DIR/Contents/Resources/en.lproj"
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
+cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin 中文拼音";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin 中文拼音";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin 中文拼音";
+EOF
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin Pinyin";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin Pinyin";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin Pinyin";
+EOF
 
 # 生成 macOS 原生 Retina 模板菜单栏图标 (AzPinyinMenuIcon.tiff: 18x18@1x + 36x36@2x，自动适配浅/深色菜单栏)
 if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
@@ -138,6 +150,8 @@ swiftc \
   -o "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
 
 echo "=== [6/7] 执行 Apple Silicon / macOS 本机 ad-hoc 代码签名 ==="
+codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-daemon"
+codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-settings"
 codesign --force --deep --sign - "$APP_DIR"
 
 echo "=== [7/7] 配置并启动 LaunchAgent 开机自启保活 ==="
@@ -170,6 +184,7 @@ cat > "$PLIST_PATH" <<EOF
 EOF
 
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH"
+"$APP_DIR/Contents/MacOS/AzPinyin" --register --enable >/dev/null 2>&1 || true
 
 echo ""
 echo "安装完成！"

@@ -169,7 +169,9 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUse
 ./scripts/build-macos-pkg.sh --release --sign-app "Developer ID Application: ..." --sign-pkg "Developer ID Installer: ..."
 ```
 
-`.pkg` 安装器会将输入法部署到系统级 `/Library/Input Methods/AzPinyin.app` 与 `/Library/Application Support/azpinyin/`，写入系统级 `/Library/LaunchAgents/dev.azpinyin.daemon.plist`（在每个登录用户的 Aqua 桌面会话中自动启动并由 `launchd` `KeepAlive=true` 服务级保活，且 IMKit 端自带断连自愈拉起），各用户个人配置与自学习词库仍独立保存在 `~/Library/Application Support/azpinyin/`。卸载命令：`sudo "/Library/Application Support/azpinyin/uninstall.sh"`（加 `--purge` 同时清除个人数据）。
+`.pkg` 安装器会将输入法部署到系统级 `/Library/Input Methods/AzPinyin.app` 与 `/Library/Application Support/azpinyin/`，写入系统级 `/Library/LaunchAgents/dev.azpinyin.daemon.plist`（在每个登录用户的 Aqua 桌面会话中自动启动并由 `launchd` `KeepAlive=true` 服务级保活，且 IMKit 端自带断连自愈拉起），安装结束时自动调用 `TISRegisterInputSource` 注册并启用输入法（免注销），各用户个人配置与自学习词库仍独立保存在 `~/Library/Application Support/azpinyin/`。卸载命令：`sudo "/Library/Application Support/azpinyin/uninstall.sh"`（加 `--purge` 同时清除个人数据）。
+
+> **macOS 首次打开未公证 `.pkg` 提示**：由于开源自编译包未附带付费 Apple Developer ID 公证，双击若提示“Apple 无法验证”，点击「完成」后到 **系统设置 → 隐私与安全性 → 仍要打开**，或终端运行 `xattr -d com.apple.quarantine ~/Downloads/azpinyin-*.pkg && open ~/Downloads/azpinyin-*.pkg` 即可正常安装。
 
 ### 2. 开发期一键编译、安装与卸载（用户级目录）
 

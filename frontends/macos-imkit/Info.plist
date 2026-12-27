@@ -4,6 +4,11 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>AzPinyin</string>
     <key>CFBundleIdentifier</key>
@@ -26,6 +31,8 @@
     <string>12.0</string>
     <key>LSBackgroundOnly</key>
     <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -44,5 +51,34 @@
     </array>
     <key>TISIntendedLanguage</key>
     <string>zh-Hans</string>
+    <key>ComponentInputModeDict</key>
+    <dict>
+        <key>tsInputModeListKey</key>
+        <dict>
+            <key>dev.azpinyin.inputmethod.AzPinyin.Hans</key>
+            <dict>
+                <key>TISIntendedLanguage</key>
+                <string>zh-Hans</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key>
+                <string>AzPinyinMenuIcon.tiff</string>
+                <key>tsInputModeDefaultStateKey</key>
+                <true/>
+                <key>tsInputModeIsVisibleKey</key>
+                <true/>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>AzPinyinMenuIcon.tiff</string>
+                <key>tsInputModePaletteIconFileKey</key>
+                <string>AzPinyinMenuIcon.tiff</string>
+                <key>tsInputModePrimaryInScriptKey</key>
+                <true/>
+                <key>tsInputModeScriptKey</key>
+                <string>smSimpChinese</string>
+            </dict>
+        </dict>
+        <key>tsVisibleInputModeOrderedArrayKey</key>
+        <array>
+            <string>dev.azpinyin.inputmethod.AzPinyin.Hans</string>
+        </array>
+    </dict>
 </dict>
 </plist>

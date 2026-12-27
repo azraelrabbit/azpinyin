@@ -768,6 +768,25 @@ enum AzPinyinApp {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
         let bundleId = Bundle.main.bundleIdentifier ?? "dev.azpinyin.inputmethod.AzPinyin"
+
+        // Called by `.pkg` postinstall / `install-macos.sh` to register (and optionally enable)
+        // the input source immediately via Carbon TIS without requiring logout/reboot.
+        if CommandLine.arguments.contains("--register") {
+            let url = Bundle.main.bundleURL as CFURL
+            let regStatus = TISRegisterInputSource(url)
+            if CommandLine.arguments.contains("--enable") {
+                let filter: [CFString: Any] = [kTISPropertyBundleID: bundleId]
+                if let list = TISCreateInputSourceList(filter as CFDictionary, true)?
+                    .takeRetainedValue() as? [TISInputSource]
+                {
+                    for src in list {
+                        TISEnableInputSource(src)
+                    }
+                }
+            }
+            exit(regStatus == noErr ? 0 : 1)
+        }
+
         Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
         NSApplication.shared.run()
     }

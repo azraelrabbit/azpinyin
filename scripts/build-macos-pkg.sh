@@ -123,12 +123,25 @@ cp -f "$ROOT_DIR/LICENSE" "$SUPPORT_DIR/LICENSE"
 cp -f "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$SUPPORT_DIR/THIRD_PARTY_NOTICES.md"
 chmod 755 "$SUPPORT_DIR/uninstall.sh"
 
-# 图标生成（Retina 菜单栏模板图标 + HIG .icns）
+# 图标生成与中英文输入模式名称本地化（确保 macOS 系统设置「简体中文」下准确显示）
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
 if [[ -x /usr/libexec/PlistBuddy ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist" || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP_DIR/Contents/Info.plist" || true
 fi
+mkdir -p "$APP_DIR/Contents/Resources/zh-Hans.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin 中文拼音";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin 中文拼音";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin 中文拼音";
+EOF
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin Pinyin";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin Pinyin";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin Pinyin";
+EOF
 if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
   if command -v tiffutil >/dev/null 2>&1; then
     tiffutil -cathidpicheck \
@@ -185,6 +198,8 @@ swiftc \
 
 # 代码签名（默认 ad-hoc，可传 --sign-app 使用 Developer ID Application 证书签名）
 if [[ "$SIGN_APP" == "-" ]]; then
+  codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-daemon"
+  codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-settings"
   codesign --force --deep --sign - "$APP_DIR"
 else
   codesign --force --options runtime --timestamp --sign "$SIGN_APP" "$SUPPORT_DIR/bin/azpinyin-daemon"
@@ -245,20 +260,26 @@ cat > "$PKG_SCRIPTS/postinstall" <<'EOF'
 #!/usr/bin/env bash
 set -e
 PLIST="/Library/LaunchAgents/dev.azpinyin.daemon.plist"
+APP="/Library/Input Methods/AzPinyin.app"
+SUPPORT="/Library/Application Support/azpinyin"
+
 chown root:wheel "$PLIST"
 chmod 644 "$PLIST"
+chmod -R a+rX "$APP" "$SUPPORT"
+xattr -rd com.apple.quarantine "$APP" "$SUPPORT" >/dev/null 2>&1 || true
 
-# 注册到 LaunchServices 便于输入法列表识别
+# 注册到 LaunchServices
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "/Library/Input Methods/AzPinyin.app" >/dev/null 2>&1 || true
+  -f "$APP" >/dev/null 2>&1 || true
 
-# 立即在当前登录用户的 GUI 会话中启动 LaunchAgent（免重启生效）
+# 立即在当前登录用户的 GUI 会话中启动 LaunchAgent 并注册/启用 TIS 输入源（免注销立即生效）
 CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
   if [[ -n "$CONSOLE_UID" ]]; then
     launchctl bootout "gui/$CONSOLE_UID/dev.azpinyin.daemon" 2>/dev/null || true
     launchctl bootstrap "gui/$CONSOLE_UID" "$PLIST" 2>/dev/null || true
+    launchctl asuser "$CONSOLE_UID" "$APP/Contents/MacOS/AzPinyin" --register --enable >/dev/null 2>&1 || true
   fi
 fi
 exit 0
