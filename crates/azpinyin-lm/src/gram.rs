@@ -213,16 +213,23 @@ impl GramModel {
         result
     }
 
+    /// Minimum transition score emitted for non-collocations (`<= 0.0`).
+    #[inline]
+    pub fn non_collocation_score(&self) -> f32 {
+        -1.65
+    }
+
     /// Strictly non-positive transition log-score (`<= 0.0`) for `azpinyin-core`'s Beam Viterbi decoder.
-    /// Strong collocations approach `0.0`; non-collocations pay `-1.6`.
+    /// Strong collocations approach `0.0`; non-collocations pay `-1.65`.
     /// Staying `<= 0.0` guarantees N-gram transitions NEVER incentivize splitting multi-char words into single chars.
     pub fn transition_score(&self, context: &str, word: &str, is_rear: bool) -> f32 {
+        let floor = self.non_collocation_score();
         let raw = self.query_raw(context, word, is_rear);
         if raw <= self.non_collocation_penalty + 1e-6 {
-            -1.35
+            floor
         } else {
-            // Map raw in (-12.0, 0.0] smoothly into (-1.35, 0.0]
-            ((raw / 12.0) * 1.35).clamp(-1.35, 0.0) as f32
+            // Map raw in (-12.0, 0.0] smoothly into (floor, 0.0]
+            ((raw / 12.0) * (-floor as f64)).clamp(floor as f64, 0.0) as f32
         }
     }
 

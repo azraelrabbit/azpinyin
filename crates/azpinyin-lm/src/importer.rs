@@ -14,9 +14,24 @@ pub struct ImportStats {
 /// Import Rime `.dict.yaml` (e.g. rime-ice `8105.dict.yaml`, `base.dict.yaml`, `ext.dict.yaml`)
 /// or plain TSV (`word\tpinyin[\tweight]`).
 pub fn import_rime_dict(lex: &mut Lexicon, path: &Path) -> io::Result<ImportStats> {
+    import_rime_dict_scaled(lex, path, 1.0)
+}
+
+/// Import Rime `.dict.yaml` with an explicit frequency multiplier (`freq_scale`, e.g. `1.0` for core
+/// modern dictionaries and `0.01`–`0.25` for secondary/encyclopedic coverage dictionaries).
+pub fn import_rime_dict_scaled(
+    lex: &mut Lexicon,
+    path: &Path,
+    freq_scale: f64,
+) -> io::Result<ImportStats> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut stats = ImportStats::default();
+    let scale = if freq_scale.is_finite() && freq_scale > 0.0 {
+        freq_scale
+    } else {
+        1.0
+    };
 
     let mut lines_iter = reader.lines().peekable();
     let mut in_yaml_header = false;
@@ -65,11 +80,16 @@ pub fn import_rime_dict(lex: &mut Lexicon, path: &Path) -> io::Result<ImportStat
             stats.lines_skipped += 1;
             continue;
         }
-        let freq: f64 = parts
+        let raw_freq: f64 = parts
             .get(2)
             .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
             .unwrap_or(100.0);
-        let weight = Lexicon::freq_to_weight(freq);
+        let scaled_freq = if raw_freq <= 0.0 {
+            0.0
+        } else {
+            raw_freq * scale
+        };
+        let weight = Lexicon::freq_to_weight(scaled_freq);
         lex.add_word(text, &cleaned_py, weight, false);
         stats.words_added += 1;
     }

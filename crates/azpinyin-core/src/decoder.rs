@@ -77,6 +77,8 @@ struct BeamPath {
     pinyin_parts: Vec<String>,
     display_parts: Vec<String>,
     all_english: bool,
+    segment_count: u8,
+    has_uncollocated_join: bool,
 }
 
 #[derive(Debug, Default)]
@@ -232,6 +234,8 @@ pub fn decode_cached(
             pinyin_parts: Vec::new(),
             display_parts: Vec::new(),
             all_english: true,
+            segment_count: 0,
+            has_uncollocated_join: false,
         });
         0
     };
@@ -285,9 +289,38 @@ pub fn decode_cached(
         lattice.raw.clone()
     };
 
-    // 1. Add top full-reach sentence candidates
+    // 1. Add top full-reach sentence candidates while filtering noisy non-Top-1 multi-segment splits
+    //    (e.g. uncollocated 1+1 single-char glue like `数如`/`书如`/`方发` under `shuru`/`fangfa`).
     if best_end > 0 {
-        for path in &beams[best_end] {
+        let top = &beams[best_end][0];
+        let top_score = top.score;
+        let top_is_single = top.segment_count <= 1;
+        let top_has_uncollocated = top.has_uncollocated_join;
+        let mut multi_seg_alts = 0usize;
+
+        for (idx, path) in beams[best_end].iter().enumerate() {
+            if idx > 0 && path.segment_count >= 2 {
+                if top_is_single && best_end <= 10 {
+                    // For short word inputs where Top-1 is already a real dictionary word,
+                    // suppress uncollocated or weak 1+1/2+1 splits so slots 2-5 stay clean.
+                    if path.has_uncollocated_join || path.score < top_score - 2.4 {
+                        continue;
+                    }
+                } else {
+                    // For longer sentences, keep up to 3 plausible full-sentence alternatives
+                    // so prefix phrases stay reachable on page 1.
+                    if multi_seg_alts >= 3 || path.score < top_score - 3.2 {
+                        continue;
+                    }
+                    if path.has_uncollocated_join
+                        && !top_has_uncollocated
+                        && path.score < top_score - 1.8
+                    {
+                        continue;
+                    }
+                }
+                multi_seg_alts += 1;
+            }
             if seen_texts.insert(path.text.clone()) {
                 candidates.push(Candidate {
                     text: path.text.clone(),
@@ -401,6 +434,9 @@ pub fn decode_cached(
             .cmp(&a.next_pos)
             .then_with(|| b.base_score.total_cmp(&a.base_score))
     });
+    let has_common_prefix_spans = prefix_spans
+        .iter()
+        .any(|s| s.next_pos < n && !s.is_english && s.base_score > -6.5);
     for span in prefix_spans {
         if candidates.len() >= MAX_CANDIDATES {
             break;
@@ -418,12 +454,44 @@ pub fn decode_cached(
         }
     }
 
-    // Final sort: full matches first (by score desc), then partial matches (longest span then score desc)
+    // Tiered final sort:
+    // - Tier 3: Top-1 & common full matches (real modern words / collocated sentences / exact English)
+    // - Tier 2: Common prefix words/chars (when Top-1 is a common multi-syllable word, keeps slots 2-5
+    //           clean instead of surfacing ultra-rare encyclopedic/chemistry homophones like `烯酮`/`津田`)
+    // - Tier 1: Ultra-rare full matches (still reachable on Page 2+ when paging!)
+    // - Tier 0: Remaining partial prefix candidates
+    let best_full_cn_score = candidates
+        .iter()
+        .filter(|c| c.is_full_match && !c.is_english)
+        .map(|c| c.score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let demote_ultra_rare = has_common_prefix_spans && best_full_cn_score > -6.5;
+
+    let rank_tier = |c: &Candidate| -> u8 {
+        if c.is_full_match {
+            if demote_ultra_rare
+                && !c.is_english
+                && c.comment.is_none()
+                && c.score < -7.8
+                && c.score < best_full_cn_score - 3.4
+            {
+                1
+            } else {
+                3
+            }
+        } else if demote_ultra_rare && !c.is_english && c.score > -16.2 {
+            // Note: prefix candidates have `-10.0` offset applied above, so `> -16.2` == `base_score > -6.2`
+            2
+        } else {
+            0
+        }
+    };
+
     candidates.sort_by(|a, b| {
-        b.is_full_match
-            .cmp(&a.is_full_match)
+        rank_tier(b)
+            .cmp(&rank_tier(a))
             .then_with(|| {
-                if a.is_full_match {
+                if a.is_full_match && b.is_full_match {
                     b.score.total_cmp(&a.score)
                 } else {
                     b.consumed_bytes
@@ -473,10 +541,12 @@ fn expand_span_into_beam(
     target_beam: &mut Vec<BeamPath>,
 ) {
     for path in current_paths {
-        let mut transition = 0.0f32;
+        let mut lex_bg = 0.0f32;
         if let (Some(pid), Some(nid)) = (path.last_word_id, span.word_id) {
-            transition += lex.bigram_bonus(pid, nid);
+            lex_bg = lex.bigram_bonus(pid, nid);
         }
+        let mut gram_score = 0.0f32;
+        let mut gram_non_colloc = false;
         if let Some(gm) = gram {
             if !span.is_english {
                 let ctx = if path.text.is_empty() {
@@ -486,13 +556,22 @@ fn expand_span_into_beam(
                 };
                 if !ctx.is_empty() {
                     let is_rear = span.next_pos == n;
-                    transition += gm.transition_score(ctx, &span.text, is_rear);
+                    gram_score = gm.transition_score(ctx, &span.text, is_rear);
+                    gram_non_colloc = gram_score <= gm.non_collocation_score() + 0.01;
                 }
             }
         }
+        let mut user_bg = 0.0f32;
         if !path.last_text.is_empty() {
-            transition += active_user.bigram_bonus(&path.last_text, &span.text);
+            user_bg = active_user.bigram_bonus(&path.last_text, &span.text);
         }
+        let transition = lex_bg + gram_score + user_bg;
+        let is_uncollocated_join = !path.text.is_empty()
+            && !path.last_is_english
+            && !span.is_english
+            && gram_non_colloc
+            && lex_bg <= 0.0
+            && user_bg <= 0.0;
 
         let new_score = path.score + span.base_score + transition;
         let mut new_text = path.text.clone();
@@ -517,6 +596,8 @@ fn expand_span_into_beam(
             pinyin_parts,
             display_parts,
             all_english: path.all_english && span.is_english,
+            segment_count: path.segment_count.saturating_add(1),
+            has_uncollocated_join: path.has_uncollocated_join || is_uncollocated_join,
         });
     }
 }

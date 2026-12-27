@@ -980,9 +980,19 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
                 }
                 let _ = unsafe { comp.EndComposition(ec) };
             } else if let Ok(inserter) = self.context.cast::<ITfInsertAtSelection>() {
-                let _ = unsafe {
+                if let Ok(range) = unsafe {
                     inserter.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &wide)
-                };
+                } {
+                    let _ = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
+                    let mut sels = [TF_SELECTION {
+                        range: std::mem::ManuallyDrop::new(Some(range)),
+                        style: TF_SELECTIONSTYLE::default(),
+                    }];
+                    let _ = unsafe { self.context.SetSelection(ec, &sels) };
+                    unsafe {
+                        std::mem::ManuallyDrop::drop(&mut sels[0].range);
+                    }
+                }
             }
         }
 
@@ -1004,6 +1014,15 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
                             unsafe { ctx_comp.StartComposition(ec, &range, &self.comp_sink) }
                         {
                             *comp_opt = Some(new_comp);
+                        }
+                        let _ = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
+                        let mut sels = [TF_SELECTION {
+                            range: std::mem::ManuallyDrop::new(Some(range)),
+                            style: TF_SELECTIONSTYLE::default(),
+                        }];
+                        let _ = unsafe { self.context.SetSelection(ec, &sels) };
+                        unsafe {
+                            std::mem::ManuallyDrop::drop(&mut sels[0].range);
                         }
                     }
                 }

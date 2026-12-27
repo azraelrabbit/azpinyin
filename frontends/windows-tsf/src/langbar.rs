@@ -7,12 +7,13 @@ use std::sync::atomic::Ordering;
 use azpinyin_proto::{DaemonRequest, DaemonResponse};
 use windows::core::{w, BSTR, GUID, PCWSTR};
 use windows::Win32::Foundation::{
-    E_INVALIDARG, E_NOTIMPL, HINSTANCE, POINT, RECT,
+    E_INVALIDARG, E_NOTIMPL, HINSTANCE, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::TextServices::{
     ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemSink, ITfLangBarItem_Impl,
     ITfMenu, ITfSource, ITfSource_Impl, TfLBIClick, GUID_LBI_INPUTMODE, TF_LANGBARITEMINFO,
@@ -20,10 +21,13 @@ use windows::Win32::UI::TextServices::{
     TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_STYLE_SHOWNINTRAYONLY, TF_LBI_TEXT, TF_LBI_TOOLTIP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetSystemMetrics,
-    LoadImageW, SetForegroundWindow, TrackPopupMenuEx, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WS_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
+    DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, LoadImageW, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TrackPopupMenuEx, ASFW_ANY, HICON, HWND_TOPMOST, IMAGE_ICON, LR_DEFAULTCOLOR,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, SWP_SHOWWINDOW,
+    SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_NULL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{implement, Interface, Ref, BOOL};
 
@@ -184,8 +188,28 @@ impl ITfLangBarItemButton_Impl for AzPinyinLangBarButton_Impl {
                 notify_langbar_sinks(&sinks);
             }
         } else if click == TF_LBI_CLK_RIGHT {
-            let st = fetch_daemon_status(&mut pipe).unwrap_or_else(|| self.shared.borrow().status);
-            let cmd = show_taskbar_options_menu(*pt, st);
+            let eff_pt = if pt.x != 0 || pt.y != 0 {
+                *pt
+            } else {
+                let mut cur = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cur) };
+                cur
+            };
+            // Grant foreground rights and delegate to azpinyin-daemon (unified uiAccess host)
+            // so right-click works reliably even when no app window has focus or host is sandboxed.
+            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            if pipe
+                .send(&DaemonRequest::ShowTrayMenu {
+                    x: eff_pt.x,
+                    y: eff_pt.y,
+                })
+                .is_some()
+            {
+                return Ok(());
+            }
+            // Fallback if daemon is offline
+            let st = self.shared.borrow().status;
+            let cmd = show_taskbar_options_menu(eff_pt, st);
             let req = match cmd {
                 MENU_TOGGLE_LANG => Some(DaemonRequest::ToggleLanguage),
                 MENU_TOGGLE_TRAD => Some(DaemonRequest::ToggleTraditional),
@@ -368,7 +392,7 @@ fn show_taskbar_options_menu(pt: POINT, st: ModeStatus) -> u32 {
         );
 
         let Ok(owner) = CreateWindowExW(
-            Default::default(),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("STATIC"),
             w!(""),
             WS_POPUP,
@@ -384,15 +408,37 @@ fn show_taskbar_options_menu(pt: POINT, st: ModeStatus) -> u32 {
             let _ = DestroyMenu(menu);
             return 0;
         };
-        let _ = SetForegroundWindow(owner);
+        let _ = SetWindowPos(owner, Some(HWND_TOPMOST), pt.x, pt.y, 0, 0, SWP_SHOWWINDOW);
+        if !SetForegroundWindow(owner).as_bool() || GetForegroundWindow() != owner {
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let _ = BringWindowToTop(owner);
+                let _ = SetForegroundWindow(owner);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
+            } else {
+                let _ = BringWindowToTop(owner);
+                let _ = SetForegroundWindow(owner);
+            }
+        }
         let chosen = TrackPopupMenuEx(
             menu,
-            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
+            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY).0,
             pt.x,
             pt.y,
             owner,
             None,
         );
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = ShowWindow(owner, SW_HIDE);
         let _ = DestroyWindow(owner);
         let _ = DestroyMenu(menu);
         chosen.0 as u32

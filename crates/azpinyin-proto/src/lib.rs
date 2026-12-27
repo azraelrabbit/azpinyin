@@ -120,6 +120,10 @@ pub enum DaemonRequest {
     ToggleTraditional,
     ToggleFullWidth,
     OpenSettings,
+    ShowTrayMenu {
+        x: i32,
+        y: i32,
+    },
     ReloadConfig,
     Ping,
 }
@@ -193,6 +197,7 @@ impl DaemonRequest {
             Self::ToggleTraditional => "TOGGLE_TRAD\n".to_string(),
             Self::ToggleFullWidth => "TOGGLE_FULLWIDTH\n".to_string(),
             Self::OpenSettings => "OPEN_SETTINGS\n".to_string(),
+            Self::ShowTrayMenu { x, y } => format!("SHOW_MENU\t{x}\t{y}\n"),
             Self::ReloadConfig => "RELOAD\n".to_string(),
             Self::Ping => "PING\n".to_string(),
         }
@@ -247,6 +252,10 @@ impl DaemonRequest {
             "TOGGLE_TRAD" => Some(Self::ToggleTraditional),
             "TOGGLE_FULLWIDTH" => Some(Self::ToggleFullWidth),
             "OPEN_SETTINGS" => Some(Self::OpenSettings),
+            "SHOW_MENU" if parts.len() >= 3 => Some(Self::ShowTrayMenu {
+                x: parts[1].parse().ok()?,
+                y: parts[2].parse().ok()?,
+            }),
             "RELOAD" => Some(Self::ReloadConfig),
             "PING" => Some(Self::Ping),
             _ => None,
@@ -609,6 +618,7 @@ mod tests {
             DaemonRequest::ToggleTraditional,
             DaemonRequest::ToggleFullWidth,
             DaemonRequest::OpenSettings,
+            DaemonRequest::ShowTrayMenu { x: 1200, y: 1040 },
             DaemonRequest::ReloadConfig,
             DaemonRequest::Ping,
         ];

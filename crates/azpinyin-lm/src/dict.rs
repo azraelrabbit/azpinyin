@@ -219,7 +219,10 @@ impl Lexicon {
     /// Anchored to a 10B-token reference corpus (`1e10`) so every word/char has `log P(w) < 0`,
     /// naturally favoring fewer, longer real words over superfluous single-character splits.
     pub fn freq_to_weight(freq: f64) -> f32 {
-        let clamped = freq.max(1.0);
+        if freq <= 0.0 {
+            return -10.8;
+        }
+        let clamped = freq.max(0.1);
         ((clamped.log10() - 10.0) as f32).min(-0.5)
     }
 

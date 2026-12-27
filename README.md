@@ -86,13 +86,17 @@
 2. 使用 `azpinyin-dict-builder` 将万象（或雾凇 `rime-ice`）词典编译为紧凑零拷贝的 `data/azpinyin.azdict`：
 
 ```bash
-# 示例：编译万象词库 + 英文词库（可附加多个 --scel 导入搜狗细胞词库）
+# 推荐：以雾凇现代常用词频为核心底盘（@1.0），分级合入扩展词库与万象长尾词库（@0.015），兼顾常用词频直觉与 200 万词覆盖
 cargo run -p azpinyin-dict-builder -- --seed \
-  --rime data/raw/wanxiang/dicts/dicts/zi.dict.yaml \
-  --rime data/raw/wanxiang/dicts/dicts/jichu.dict.yaml \
-  --rime data/raw/wanxiang/dicts/dicts/duoyin.dict.yaml \
-  --rime data/raw/wanxiang/dicts/dicts/diming.dict.yaml \
+  --rime data/raw/rime-ice/cn_dicts/8105.dict.yaml@1.0 \
+  --rime data/raw/rime-ice/cn_dicts/base.dict.yaml@1.0 \
+  --rime data/raw/rime-ice/cn_dicts/ext.dict.yaml@0.6 \
+  --rime data/raw/rime-ice/cn_dicts/41448.dict.yaml@0.01 \
+  --rime data/raw/wanxiang/dicts/dicts/duoyin.dict.yaml@0.4 \
+  --rime data/raw/wanxiang/dicts/dicts/jichu.dict.yaml@0.015 \
   --en data/raw/wanxiang/dicts/dicts/en.dict.yaml \
+  --en data/raw/rime-ice/en_dicts/en.dict.yaml \
+  --en data/raw/rime-ice/en_dicts/en_ext.dict.yaml \
   --out data/azpinyin.azdict
 ```
 

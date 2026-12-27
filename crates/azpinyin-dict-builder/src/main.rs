@@ -4,21 +4,32 @@ use std::process;
 use std::time::Instant;
 
 use azpinyin_lm::importer::{
-    import_bigrams, import_english_dict, import_rime_dict, import_sogou_scel,
+    import_bigrams, import_english_dict, import_rime_dict_scaled, import_sogou_scel,
 };
 use azpinyin_lm::seed::build_seed_lexicon;
 use azpinyin_lm::Lexicon;
+
+fn parse_scaled_path(raw: &str) -> (PathBuf, f64) {
+    if let Some((path_part, scale_part)) = raw.rsplit_once('@') {
+        if let Ok(scale) = scale_part.parse::<f64>() {
+            if scale.is_finite() && scale > 0.0 && !path_part.is_empty() {
+                return (PathBuf::from(path_part), scale);
+            }
+        }
+    }
+    (PathBuf::from(raw), 1.0)
+}
 
 fn print_usage() {
     eprintln!(
         "Usage: azpinyin-dict-builder --out <file.azdict> [options]
 Options:
-  --seed                   Include built-in starter lexicon & bigrams
-  --rime <file.dict.yaml>  Import Rime/rime-ice dictionary (repeatable)
-  --scel <file.scel>       Import Sogou cell dictionary .scel (repeatable)
-  --en <file.tsv>          Import English wordlist TSV (repeatable)
-  --bigram <file.tsv|arpa> Import Bigram TSV or KenLM ARPA (repeatable)
-  --out <file.azdict>      Output compact binary dictionary path"
+  --seed                           Include built-in starter lexicon & bigrams
+  --rime <file.dict.yaml[@scale]>  Import Rime/rime-ice/Wanxiang dict with optional weight scale (repeatable)
+  --scel <file.scel>               Import Sogou cell dictionary .scel (repeatable)
+  --en <file.tsv>                  Import English wordlist TSV (repeatable)
+  --bigram <file.tsv|arpa>         Import Bigram TSV or KenLM ARPA (repeatable)
+  --out <file.azdict>              Output compact binary dictionary path"
     );
 }
 
@@ -30,7 +41,7 @@ fn main() {
     }
 
     let mut include_seed = false;
-    let mut rime_files: Vec<PathBuf> = Vec::new();
+    let mut rime_files: Vec<(PathBuf, f64)> = Vec::new();
     let mut scel_files: Vec<PathBuf> = Vec::new();
     let mut en_files: Vec<PathBuf> = Vec::new();
     let mut bigram_files: Vec<PathBuf> = Vec::new();
@@ -42,7 +53,7 @@ fn main() {
             "--seed" => include_seed = true,
             "--rime" if i + 1 < args.len() => {
                 i += 1;
-                rime_files.push(PathBuf::from(&args[i]));
+                rime_files.push(parse_scaled_path(&args[i]));
             }
             "--scel" if i + 1 < args.len() => {
                 i += 1;
@@ -85,10 +96,10 @@ fn main() {
         Lexicon::new()
     };
 
-    for path in &rime_files {
-        match import_rime_dict(&mut lex, path) {
+    for (path, scale) in &rime_files {
+        match import_rime_dict_scaled(&mut lex, path, *scale) {
             Ok(st) => println!(
-                "[rime] {} -> +{} words (skipped {})",
+                "[rime x{scale}] {} -> +{} words (skipped {})",
                 path.display(),
                 st.words_added,
                 st.lines_skipped

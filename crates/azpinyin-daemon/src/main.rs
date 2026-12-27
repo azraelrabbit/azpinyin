@@ -36,6 +36,7 @@ enum UiCommand {
     SetTheme(Theme),
     HotkeyToggleLanguage,
     OpenSettings,
+    ShowTrayMenu(i32, i32),
 }
 
 /// Lock-free flags shared with the Windows low-level keyboard hook (WH_KEYBOARD_LL) so Ctrl+Space
@@ -193,6 +194,10 @@ impl DaemonState {
             }
             DaemonRequest::OpenSettings => {
                 let _ = self.ui_tx.send(UiCommand::OpenSettings);
+                DaemonResponse::Ack
+            }
+            DaemonRequest::ShowTrayMenu { x, y } => {
+                let _ = self.ui_tx.send(UiCommand::ShowTrayMenu(x, y));
                 DaemonResponse::Ack
             }
             DaemonRequest::ReloadConfig => {
@@ -1077,6 +1082,12 @@ fn run_windows_ui_loop(
                 }
                 UiCommand::OpenSettings => {
                     spawn_native_settings(&state);
+                }
+                UiCommand::ShowTrayMenu(x, y) => {
+                    if let Some(t) = tray_icon.as_mut() {
+                        t.update_status(snapshot_tray_status(&state));
+                        t.show_menu_at(x, y);
+                    }
                 }
                 UiCommand::HotkeyToggleLanguage => {
                     if let Ok(mut guard) = state.lock() {
