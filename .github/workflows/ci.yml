@@ -36,7 +36,7 @@ jobs:
             frontends/macos-imkit/Sources/AzPinyinController.swift \
             frontends/macos-imkit/Sources/CandidatePanel.swift \
             -o /tmp/AzPinyin-ci-check
-          swiftc -O -framework Cocoa -framework WebKit \
+          swiftc -O -parse-as-library -framework Cocoa -framework WebKit \
             frontends/macos-imkit/Sources/SettingsApp.swift \
             -o /tmp/AzPinyinSettings-ci-check
           rm -f /tmp/AzPinyin-ci-check /tmp/AzPinyinSettings-ci-check

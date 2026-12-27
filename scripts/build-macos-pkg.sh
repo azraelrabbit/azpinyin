@@ -177,6 +177,7 @@ fi
 cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
 swiftc \
   -O \
+  -parse-as-library \
   -framework Cocoa \
   -framework WebKit \
   "$ROOT_DIR/frontends/macos-imkit/Sources/SettingsApp.swift" \

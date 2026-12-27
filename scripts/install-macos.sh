@@ -131,6 +131,7 @@ if [[ -f "$ICNS_OUT" ]]; then
 fi
 swiftc \
   -O \
+  -parse-as-library \
   -framework Cocoa \
   -framework WebKit \
   "$ROOT_DIR/frontends/macos-imkit/Sources/SettingsApp.swift" \
