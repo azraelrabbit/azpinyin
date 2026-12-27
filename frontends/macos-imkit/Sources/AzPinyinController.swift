@@ -774,14 +774,40 @@ enum AzPinyinApp {
         if CommandLine.arguments.contains("--register") {
             let url = Bundle.main.bundleURL as CFURL
             let regStatus = TISRegisterInputSource(url)
+            print("TISRegisterInputSource(\(Bundle.main.bundleURL.path)) = \(regStatus)")
+
             if CommandLine.arguments.contains("--enable") {
                 let filter: [CFString: Any] = [kTISPropertyBundleID: bundleId]
-                if let list = TISCreateInputSourceList(filter as CFDictionary, true)?
-                    .takeRetainedValue() as? [TISInputSource]
-                {
-                    for src in list {
-                        TISEnableInputSource(src)
+                var sources: [TISInputSource] = []
+                for attempt in 0..<5 {
+                    if let list = TISCreateInputSourceList(filter as CFDictionary, true)?
+                        .takeRetainedValue() as? [TISInputSource],
+                       !list.isEmpty
+                    {
+                        sources = list
+                        break
                     }
+                    if attempt < 4 {
+                        usleep(100_000)
+                    }
+                }
+
+                // Enable parent input method bundle first, then child input mode(s).
+                // Never skip based on kTISPropertyInputSourceIsEnabled (macOS reports default
+                // metadata true before user activation, see rime/squirrel#1212).
+                let modeType = kTISTypeKeyboardInputMode as String
+                let sorted = sources.sorted { a, b in
+                    let ta = Self.tisStringProperty(a, kTISPropertyInputSourceType) ?? ""
+                    let tb = Self.tisStringProperty(b, kTISPropertyInputSourceType) ?? ""
+                    return (ta != modeType) && (tb == modeType)
+                }
+
+                print("TISCreateInputSourceList(\(bundleId)) found \(sorted.count) source(s)")
+                for src in sorted {
+                    let sid = Self.tisStringProperty(src, kTISPropertyInputSourceID) ?? "<unknown>"
+                    let stype = Self.tisStringProperty(src, kTISPropertyInputSourceType) ?? "<unknown>"
+                    let rc = TISEnableInputSource(src)
+                    print("TISEnableInputSource(\(sid) [\(stype)]) = \(rc)")
                 }
             }
             exit(regStatus == noErr ? 0 : 1)
@@ -789,5 +815,10 @@ enum AzPinyinApp {
 
         Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
         NSApplication.shared.run()
+    }
+
+    private static func tisStringProperty(_ src: TISInputSource, _ key: CFString) -> String? {
+        guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
     }
 }

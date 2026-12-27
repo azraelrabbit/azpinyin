@@ -41,8 +41,6 @@
     <string>AzPinyin_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>AzPinyinController</string>
-    <key>TISInputSourceID</key>
-    <string>dev.azpinyin.inputmethod.AzPinyin</string>
     <key>tsInputMethodIconFileKey</key>
     <string>AzPinyinMenuIcon.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
@@ -57,6 +55,8 @@
         <dict>
             <key>dev.azpinyin.inputmethod.AzPinyin.Hans</key>
             <dict>
+                <key>TISInputSourceID</key>
+                <string>dev.azpinyin.inputmethod.AzPinyin.Hans</string>
                 <key>TISIntendedLanguage</key>
                 <string>zh-Hans</string>
                 <key>tsInputModeAlternateMenuIconFileKey</key>
@@ -72,7 +72,7 @@
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
-                <string>smSimpChinese</string>
+                <string>smUnicodeScript</string>
             </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>

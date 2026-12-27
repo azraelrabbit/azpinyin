@@ -268,26 +268,48 @@ chmod 644 "$PLIST"
 chmod -R a+rX "$APP" "$SUPPORT"
 xattr -rd com.apple.quarantine "$APP" "$SUPPORT" >/dev/null 2>&1 || true
 
-# 注册到 LaunchServices
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -f "$APP" >/dev/null 2>&1 || true
+# 注册到 LaunchServices（系统级）
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREG" -f "$APP" >/dev/null 2>&1 || true
 
-# 立即在当前登录用户的 GUI 会话中启动 LaunchAgent 并注册/启用 TIS 输入源（免注销立即生效）
-CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+# 立即在当前登录用户的 GUI 会话 + 用户身份下启动 LaunchAgent 并注册/启用 TIS 输入源（免注销立即生效）
+# 注意：launchctl asuser 仅切换 Mach 会话，不会切换 EUID，必须配合 sudo -u 才能写入当前用户的 HIToolbox 偏好！
+CONSOLE_USER="$(echo "show State:/Users/ConsoleUser" | scutil 2>/dev/null | awk '/Name :/ && !/loginwindow/ {print $3; exit}')"
+if [[ -z "$CONSOLE_USER" ]]; then
+  CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+fi
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
   if [[ -n "$CONSOLE_UID" ]]; then
     launchctl bootout "gui/$CONSOLE_UID/dev.azpinyin.daemon" 2>/dev/null || true
     launchctl bootstrap "gui/$CONSOLE_UID" "$PLIST" 2>/dev/null || true
-    launchctl asuser "$CONSOLE_UID" "$APP/Contents/MacOS/AzPinyin" --register --enable >/dev/null 2>&1 || true
+    launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" "$LSREG" -f "$APP" >/dev/null 2>&1 || true
+    launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" \
+      "$APP/Contents/MacOS/AzPinyin" --register --enable >/tmp/azpinyin-postinstall.log 2>&1 || true
+    chmod 644 /tmp/azpinyin-postinstall.log 2>/dev/null || true
   fi
 fi
 exit 0
 EOF
 chmod 755 "$PKG_SCRIPTS/preinstall" "$PKG_SCRIPTS/postinstall"
 
+# 禁用 pkgbuild 默认的 BundleIsRelocatable 与 BundleIsVersionChecked：
+# 确保 AzPinyin.app / AzPinyinSettings.app 每次安装都精准覆写到 /Library/Input Methods/，
+# 不会被 Installer 重定向到磁盘其他副本或因版本比对跳过写入
+COMPONENT_PLIST="$WORK_DIR/components.plist"
+pkgbuild --analyze --root "$PKG_ROOT" "$COMPONENT_PLIST"
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  idx=0
+  while /usr/libexec/PlistBuddy -c "Print :$idx:RootRelativeBundlePath" "$COMPONENT_PLIST" >/dev/null 2>&1; do
+    /usr/libexec/PlistBuddy -c "Set :$idx:BundleIsRelocatable false" "$COMPONENT_PLIST"
+    /usr/libexec/PlistBuddy -c "Set :$idx:BundleIsVersionChecked false" "$COMPONENT_PLIST" || true
+    idx=$((idx + 1))
+  done
+fi
+
 pkgbuild \
   --root "$PKG_ROOT" \
+  --component-plist "$COMPONENT_PLIST" \
   --scripts "$PKG_SCRIPTS" \
   --identifier "dev.azpinyin.pkg" \
   --version "$VERSION" \
