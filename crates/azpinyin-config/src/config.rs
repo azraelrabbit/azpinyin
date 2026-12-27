@@ -39,6 +39,7 @@ pub struct AppConfig {
     pub key_toggle_punctuation: String,
     pub key_toggle_traditional: String,
     pub toggle_lang_ctrl_space: bool,
+    pub toggle_lang_ctrl_shift: bool,
     pub toggle_lang_shift: bool,
     pub toggle_lang_ctrl: bool,
     pub toggle_fullwidth_shift_space: bool,
@@ -121,7 +122,8 @@ impl Default for AppConfig {
             key_toggle_punctuation: "Ctrl+.".to_string(),
             key_toggle_traditional: "Ctrl+Shift+F".to_string(),
             toggle_lang_ctrl_space: true,
-            toggle_lang_shift: cfg!(target_os = "macos"),
+            toggle_lang_ctrl_shift: cfg!(target_os = "macos"),
+            toggle_lang_shift: false,
             toggle_lang_ctrl: false,
             toggle_fullwidth_shift_space: false,
             page_comma_period: true,
@@ -238,6 +240,11 @@ impl AppConfig {
         }
 
         km.tap_modifier_bindings.clear();
+        km.ctrl_shift_action = if self.toggle_lang_ctrl_shift {
+            Some(Action::ToggleLanguage)
+        } else {
+            None
+        };
         if self.toggle_lang_shift {
             km.tap_modifier_bindings
                 .insert(KeyCode::LeftShift, Action::ToggleLanguage);
@@ -361,7 +368,14 @@ impl AppConfig {
         s.push_str("[keymap]\n");
         s.push_str(&format!("toggle_punctuation = \"{}\"\n", esc(&self.key_toggle_punctuation)));
         s.push_str(&format!("toggle_traditional = \"{}\"\n", esc(&self.key_toggle_traditional)));
-        s.push_str(&format!("toggle_lang_ctrl_space = {}\n", self.toggle_lang_ctrl_space));
+        s.push_str(&format!(
+            "toggle_lang_ctrl_space = {}\n",
+            self.toggle_lang_ctrl_space
+        ));
+        s.push_str(&format!(
+            "toggle_lang_ctrl_shift = {}\n",
+            self.toggle_lang_ctrl_shift
+        ));
         s.push_str(&format!("toggle_lang_shift = {}\n", self.toggle_lang_shift));
         s.push_str(&format!("toggle_lang_ctrl = {}\n", self.toggle_lang_ctrl));
         s.push_str(&format!("toggle_fullwidth_shift_space = {}\n", self.toggle_fullwidth_shift_space));
@@ -534,6 +548,9 @@ impl AppConfig {
                     "toggle_lang_ctrl_space" => {
                         cfg.toggle_lang_ctrl_space = parse_bool(&val, cfg.toggle_lang_ctrl_space)
                     }
+                    "toggle_lang_ctrl_shift" => {
+                        cfg.toggle_lang_ctrl_shift = parse_bool(&val, cfg.toggle_lang_ctrl_shift)
+                    }
                     "toggle_lang_shift" => {
                         cfg.toggle_lang_shift = parse_bool(&val, cfg.toggle_lang_shift)
                     }
@@ -670,6 +687,7 @@ mod tests {
         cfg.gram_model = "wanxiang-lts-zh-hans.gram".to_string();
         cfg.fuzzy.z_zh = true;
         cfg.fuzzy.an_ang = true;
+        cfg.toggle_lang_ctrl_shift = true;
         cfg.toggle_lang_shift = true;
         cfg.page_brackets = true;
         cfg.word_to_char_mode = "brackets".to_string();

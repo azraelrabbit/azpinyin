@@ -302,6 +302,45 @@ impl DaemonState {
                     };
                 };
 
+                // Solo Ctrl+Shift chord release sent from TSF / IMKit triggers ToggleLanguage cleanly
+                // without conflicting with Shift+letter/symbol or macOS system Ctrl+Space.
+                if !pressed
+                    && mods == (MOD_CTRL | MOD_SHIFT)
+                    && matches!(
+                        ev.code,
+                        KeyCode::LeftShift
+                            | KeyCode::RightShift
+                            | KeyCode::LeftCtrl
+                            | KeyCode::RightCtrl
+                    )
+                {
+                    if let Some(action) = self.engine.keymap.ctrl_shift_action {
+                        let prev_state = self.engine.state_mgr.current();
+                        let out = self.engine.trigger_action(action);
+                        let next_state = out.snapshot.state;
+                        if next_state != prev_state {
+                            let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                            self.pending_toast = Some(status.clone());
+                            let _ = self
+                                .ui_tx
+                                .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                        } else {
+                            self.pending_toast = None;
+                            let _ = self.ui_tx.send(UiCommand::Hide);
+                        }
+                        return DaemonResponse::KeyResult {
+                            handled: true,
+                            preedit: out.snapshot.preedit,
+                            commit_text: out.commit_text,
+                        };
+                    }
+                    return DaemonResponse::KeyResult {
+                        handled: false,
+                        preedit: String::new(),
+                        commit_text: None,
+                    };
+                }
+
                 // Solo Shift/Ctrl-tap release sent from TSF / IMKit triggers ToggleLanguage cleanly
                 if !pressed
                     && matches!(

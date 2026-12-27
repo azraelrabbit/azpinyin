@@ -65,8 +65,12 @@ struct ServiceInner {
     langbar_shared: Rc<RefCell<LangBarShared>>,
     pipe: PipeClient,
     app_id: String,
-    /// Tracks solo Shift press (without eating VK_SHIFT in OnTestKeyDown) so Shift+Click/Shift+A never break.
+    /// Tracks solo Shift/Ctrl tap press (without eating keyDown) so Shift+Click/Shift+A never break.
     shift_tap_armed: Option<u16>,
+    /// Tracks solo Ctrl+Shift chord press (armed when Ctrl & Shift are held together without other keys).
+    ctrl_shift_armed: bool,
+    /// Prevents lifting the second key of a completed/cancelled modifier chord from triggering solo tap.
+    suppress_solo_until_empty: bool,
     /// Tracks last reported password/secure-input state to avoid redundant IPC calls.
     last_secure_mode: bool,
 }
@@ -105,6 +109,8 @@ impl AzPinyinTextService {
                 pipe: PipeClient::new(),
                 app_id: current_process_basename(),
                 shift_tap_armed: None,
+                ctrl_shift_armed: false,
+                suppress_solo_until_empty: false,
                 last_secure_mode: false,
             }),
         }
@@ -388,6 +394,8 @@ impl ITfThreadMgrEventSink_Impl for AzPinyinTextService_Impl {
     ) -> windows_core::Result<()> {
         let mut inner = self.inner.borrow_mut();
         inner.shift_tap_armed = None;
+        inner.ctrl_shift_armed = false;
+        inner.suppress_solo_until_empty = false;
         if pdimfocus.is_none() {
             let _ = inner.pipe.send(&DaemonRequest::Blur);
             return Ok(());
@@ -422,6 +430,8 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         if !fforeground.as_bool() {
             let mut inner = self.inner.borrow_mut();
             inner.shift_tap_armed = None;
+            inner.ctrl_shift_armed = false;
+            inner.suppress_solo_until_empty = false;
             let _ = inner.pipe.send(&DaemonRequest::Blur);
         }
         Ok(())
@@ -437,26 +447,39 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         let mods = current_modifiers();
         let mut inner = self.inner.borrow_mut();
 
-        // Never eat Shift/Ctrl down (keeps Shift+Click, Ctrl+C, Ctrl+. native); just arm solo-tap tracker
+        // Never eat Shift/Ctrl down (keeps Shift+Click, Ctrl+C, Ctrl+. native); track solo tap & Ctrl+Shift chord
         if is_tap_modifier_vk(vkey) {
             let exact_vk = resolve_tap_modifier_side(vkey, lparam);
-            let other_mods = if is_shift_vk(vkey) {
-                mods & (MOD_CTRL | MOD_ALT | MOD_META)
-            } else {
-                mods & (MOD_SHIFT | MOD_ALT | MOD_META)
-            };
-            if other_mods == 0 {
-                if inner.shift_tap_armed.is_none() {
-                    inner.shift_tap_armed = Some(exact_vk);
-                }
-            } else {
+            if (mods & (MOD_ALT | MOD_META)) != 0 {
                 inner.shift_tap_armed = None;
+                inner.ctrl_shift_armed = false;
+                inner.suppress_solo_until_empty = true;
+                return Ok(false.into());
+            }
+            let effective_mods = mods | if is_shift_vk(vkey) { MOD_SHIFT } else { MOD_CTRL };
+            if effective_mods == (MOD_CTRL | MOD_SHIFT) {
+                inner.shift_tap_armed = None;
+                if !inner.suppress_solo_until_empty {
+                    inner.ctrl_shift_armed = true;
+                }
+                return Ok(false.into());
+            }
+            if inner.suppress_solo_until_empty {
+                inner.shift_tap_armed = None;
+                return Ok(false.into());
+            }
+            if inner.shift_tap_armed.is_none() {
+                inner.shift_tap_armed = Some(exact_vk);
             }
             return Ok(false.into());
         }
 
-        // Any other key cancels pending Shift tap
+        // Any other key cancels pending Shift/Ctrl tap & Ctrl+Shift chord
         inner.shift_tap_armed = None;
+        inner.ctrl_shift_armed = false;
+        if (mods & (MOD_CTRL | MOD_SHIFT | MOD_ALT | MOD_META)) != 0 {
+            inner.suppress_solo_until_empty = true;
+        }
 
         let ch = translate_vk_char(vkey, lparam);
         let eat = match inner.pipe.send(&DaemonRequest::TestKey {
@@ -478,10 +501,17 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
         let vkey = wparam.0 as u16;
-        let inner = self.inner.borrow();
-        if is_tap_modifier_vk(vkey) && inner.shift_tap_armed.is_some() {
+        let mut inner = self.inner.borrow_mut();
+        if is_tap_modifier_vk(vkey) {
             let _ = resolve_tap_modifier_side(vkey, lparam);
-            return Ok(true.into());
+            if inner.ctrl_shift_armed || inner.shift_tap_armed.is_some() {
+                return Ok(true.into());
+            }
+            let remaining = current_modifiers()
+                & !(if is_shift_vk(vkey) { MOD_SHIFT } else { MOD_CTRL });
+            if remaining == 0 {
+                inner.suppress_solo_until_empty = false;
+            }
         }
         Ok(false.into())
     }
@@ -555,15 +585,27 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         lparam: LPARAM,
     ) -> windows_core::Result<BOOL> {
         let vkey = wparam.0 as u16;
-        let armed = {
+        let trigger: Option<(u16, u8)> = {
             let mut inner = self.inner.borrow_mut();
             if is_tap_modifier_vk(vkey) {
-                inner.shift_tap_armed.take()
+                let remaining = current_modifiers()
+                    & !(if is_shift_vk(vkey) { MOD_SHIFT } else { MOD_CTRL });
+                if inner.ctrl_shift_armed {
+                    inner.ctrl_shift_armed = false;
+                    inner.shift_tap_armed = None;
+                    inner.suppress_solo_until_empty = remaining != 0;
+                    Some((VK_LSHIFT.0, MOD_CTRL | MOD_SHIFT))
+                } else {
+                    if remaining == 0 {
+                        inner.suppress_solo_until_empty = false;
+                    }
+                    inner.shift_tap_armed.take().map(|vk| (vk, 0))
+                }
             } else {
                 None
             }
         };
-        let Some(shift_vk) = armed else {
+        let Some((trigger_vk, trigger_mods)) = trigger else {
             return Ok(false.into());
         };
         let _ = lparam;
@@ -577,9 +619,9 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         let resp = {
             let mut inner = self.inner.borrow_mut();
             inner.pipe.send(&DaemonRequest::KeyEvent {
-                vkey: shift_vk,
+                vkey: trigger_vk,
                 ch: None,
-                mods: 0,
+                mods: trigger_mods,
                 pressed: false,
                 caret,
             })

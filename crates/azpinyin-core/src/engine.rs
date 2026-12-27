@@ -608,6 +608,11 @@ impl Engine {
         self.page * self.page_size + self.highlighted_in_page
     }
 
+    /// Execute a resolved high-level `Action` directly (used for chord-only triggers such as `Ctrl+Shift`).
+    pub fn trigger_action(&mut self, action: Action) -> EngineOutput {
+        self.handle_action(action)
+    }
+
     fn handle_action(&mut self, action: Action) -> EngineOutput {
         let mut commit_text = None;
         match action {

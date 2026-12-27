@@ -123,6 +123,10 @@ final class CandidatePanel: NSPanel {
     func applyThemeWireLine(_ line: String) {
         if let theme = PanelTheme.parseWireLine(line) {
             visualEffect.layer?.cornerRadius = theme.cornerRadius
+            if let rgb = theme.background.usingColorSpace(.sRGB) {
+                let lum = 0.299 * rgb.redComponent + 0.587 * rgb.greenComponent + 0.114 * rgb.blueComponent
+                visualEffect.appearance = NSAppearance(named: lum >= 0.5 ? .aqua : .darkAqua)
+            }
             contentViewBox.setTheme(theme)
         }
     }

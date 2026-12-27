@@ -193,6 +193,9 @@ final class AzPinyinController: IMKInputController {
     private var currentPreedit = ""
     private var tapModifierArmed: UInt16? = nil
     private var tapModifierTime: TimeInterval = 0
+    private var ctrlShiftChordArmed = false
+    private var ctrlShiftChordTime: TimeInterval = 0
+    private var suppressSoloUntilEmpty = false
     private var lastSecureMode = false
 
     private func syncSecureMode(force: Bool = false) {
@@ -210,6 +213,8 @@ final class AzPinyinController: IMKInputController {
         isComposingLocally = false
         currentPreedit = ""
         tapModifierArmed = nil
+        ctrlShiftChordArmed = false
+        suppressSoloUntilEmpty = false
 
         guard let client = sender as? IMKTextInput else { return }
         let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
@@ -230,6 +235,8 @@ final class AzPinyinController: IMKInputController {
         isComposingLocally = false
         currentPreedit = ""
         tapModifierArmed = nil
+        ctrlShiftChordArmed = false
+        suppressSoloUntilEmpty = false
         _ = ipc.sendLine("BLUR\n")
         Self.panel.hidePanel()
         super.deactivateServer(sender)
@@ -264,38 +271,78 @@ final class AzPinyinController: IMKInputController {
         Self.activeController = self
         currentClient = sender as AnyObject
 
-        // Detect solo Shift or Ctrl tap cleanly via flagsChanged:
-        // - Ignores CapsLock / NumPad / Fn flags so tap works even with CapsLock on
-        // - Guards against Shift+MouseClick/Drag and long holds (> 0.45s)
+        // Detect Ctrl+Shift chord and optional solo Shift/Ctrl tap cleanly via flagsChanged:
+        // - Ignores CapsLock / NumPad / Fn flags so modifiers work even with CapsLock on
+        // - Guards against Shift+letter, Ctrl+Shift+F, Shift+Click/Drag, and long holds
         if event.type == .flagsChanged {
             let activeMods = event.modifierFlags.intersection([.shift, .control, .option, .command])
             let mouseDown = NSEvent.pressedMouseButtons != 0
+            let now = ProcessInfo.processInfo.systemUptime
+
+            if activeMods.contains(.option) || activeMods.contains(.command) || mouseDown {
+                tapModifierArmed = nil
+                ctrlShiftChordArmed = false
+                suppressSoloUntilEmpty = !activeMods.isEmpty
+                return false
+            }
+
+            // 1) Ctrl+Shift solo chord: arm when both Ctrl and Shift are held together (in either order)
+            if activeMods == [.control, .shift] {
+                tapModifierArmed = nil
+                if !suppressSoloUntilEmpty && !ctrlShiftChordArmed {
+                    ctrlShiftChordArmed = true
+                    ctrlShiftChordTime = now
+                }
+                return false
+            }
+
+            // If we just left [.control, .shift] without any intervening keyDown, trigger Ctrl+Shift toggle
+            if ctrlShiftChordArmed {
+                let elapsed = now - ctrlShiftChordTime
+                ctrlShiftChordArmed = false
+                tapModifierArmed = nil
+                suppressSoloUntilEmpty = !activeMods.isEmpty
+                if elapsed < 0.85 {
+                    _ = dispatchKey(vkey: 0xA0, ch: nil, mods: 3, pressed: false, client: client)
+                }
+                return false
+            }
+
+            if suppressSoloUntilEmpty {
+                if activeMods.isEmpty {
+                    suppressSoloUntilEmpty = false
+                }
+                tapModifierArmed = nil
+                return false
+            }
+
+            // 2) Optional solo Shift / Ctrl tap (off by default on macOS; user-configurable in Settings)
             switch event.keyCode {
             case 56, 60: // LeftShift / RightShift
-                if activeMods == .shift && !mouseDown {
+                if activeMods == .shift {
                     if tapModifierArmed == nil {
                         tapModifierArmed = event.keyCode == 60 ? 0xA1 : 0xA0
-                        tapModifierTime = ProcessInfo.processInfo.systemUptime
+                        tapModifierTime = now
                     }
                 } else if activeMods.isEmpty, let vk = tapModifierArmed {
-                    let elapsed = ProcessInfo.processInfo.systemUptime - tapModifierTime
+                    let elapsed = now - tapModifierTime
                     tapModifierArmed = nil
-                    if !mouseDown && elapsed < 0.45 {
+                    if elapsed < 0.45 {
                         _ = dispatchKey(vkey: vk, ch: nil, mods: 0, pressed: false, client: client)
                     }
                 } else {
                     tapModifierArmed = nil
                 }
             case 59, 62: // LeftControl / RightControl
-                if activeMods == .control && !mouseDown {
+                if activeMods == .control {
                     if tapModifierArmed == nil {
                         tapModifierArmed = event.keyCode == 62 ? 0xA3 : 0xA2
-                        tapModifierTime = ProcessInfo.processInfo.systemUptime
+                        tapModifierTime = now
                     }
                 } else if activeMods.isEmpty, let vk = tapModifierArmed {
-                    let elapsed = ProcessInfo.processInfo.systemUptime - tapModifierTime
+                    let elapsed = now - tapModifierTime
                     tapModifierArmed = nil
-                    if !mouseDown && elapsed < 0.45 {
+                    if elapsed < 0.45 {
                         _ = dispatchKey(vkey: vk, ch: nil, mods: 0, pressed: false, client: client)
                     }
                 } else {
@@ -309,6 +356,10 @@ final class AzPinyinController: IMKInputController {
 
         guard event.type == .keyDown else { return false }
         tapModifierArmed = nil
+        ctrlShiftChordArmed = false
+        if !event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty {
+            suppressSoloUntilEmpty = true
+        }
 
         let mods = encodeModifiers(event.modifierFlags)
         // MacBook ergonomics: Ctrl+Backspace while composing maps to Forward Delete (0x2E) for DeleteUserCandidate
@@ -371,7 +422,7 @@ final class AzPinyinController: IMKInputController {
         m.addItem(.separator())
 
         let langItem = NSMenuItem(
-            title: st.chinese ? "中文模式（单按 Shift 切换）" : "英文模式（单按 Shift 切中文）",
+            title: st.chinese ? "中文模式" : "英文模式（点击切回中文）",
             action: #selector(menuToggleLanguage(_:)),
             keyEquivalent: ""
         )
@@ -418,16 +469,17 @@ final class AzPinyinController: IMKInputController {
         let themeMenuItem = NSMenuItem(title: "候选框主题", action: nil, keyEquivalent: "")
         applySymbol(themeMenuItem, name: "paintpalette")
         let themeSub = NSMenu(title: "候选框主题")
-        let presets: [(String, String)] = [
-            ("fluent_dark", "Fluent Dark"),
-            ("fluent_light", "Fluent Light"),
-            ("tokyo_night", "Tokyo Night"),
-            ("catppuccin_latte", "Catppuccin Latte"),
+        // Dedicated @objc selectors per preset: macOS IMKit serializes NSMenu across XPC to
+        // TextInputMenuAgent and drops `representedObject` (and passes an NSDictionary as sender).
+        let presets: [(String, String, Selector)] = [
+            ("fluent_dark", "Fluent Dark", #selector(menuSelectThemeFluentDark(_:))),
+            ("fluent_light", "Fluent Light", #selector(menuSelectThemeFluentLight(_:))),
+            ("tokyo_night", "Tokyo Night", #selector(menuSelectThemeTokyoNight(_:))),
+            ("catppuccin_latte", "Catppuccin Latte", #selector(menuSelectThemeCatppuccinLatte(_:))),
         ]
-        for (id, title) in presets {
-            let item = NSMenuItem(title: title, action: #selector(menuSelectTheme(_:)), keyEquivalent: "")
+        for (id, title, sel) in presets {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             item.target = self
-            item.representedObject = id
             item.state = (id == activeThemeId) ? .on : .off
             themeSub.addItem(item)
         }
@@ -483,10 +535,25 @@ final class AzPinyinController: IMKInputController {
         showPendingPopupIfAny()
     }
 
-    @objc private func menuSelectTheme(_ sender: NSMenuItem) {
-        guard let presetId = sender.representedObject as? String else { return }
+    private func applyThemePreset(_ presetId: String) {
         _ = ipc.sendLine("SETTHEME\t\(wireEsc(presetId))\n")
         syncThemeFromDaemon()
+    }
+
+    @objc private func menuSelectThemeFluentDark(_ sender: Any?) {
+        applyThemePreset("fluent_dark")
+    }
+
+    @objc private func menuSelectThemeFluentLight(_ sender: Any?) {
+        applyThemePreset("fluent_light")
+    }
+
+    @objc private func menuSelectThemeTokyoNight(_ sender: Any?) {
+        applyThemePreset("tokyo_night")
+    }
+
+    @objc private func menuSelectThemeCatppuccinLatte(_ sender: Any?) {
+        applyThemePreset("catppuccin_latte")
     }
 
     @objc private func menuReloadConfig(_ sender: Any?) {

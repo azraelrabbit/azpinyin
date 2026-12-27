@@ -269,11 +269,12 @@
     <div class="card">
       <h2>模式切换</h2>
       <div class="row">
-        <div class="row-info">中/英文模式切换<small>支持多选，单按 Shift/Ctrl 绝不干扰组合键或 Shift+点击</small></div>
+        <div class="row-info">中/英文模式切换<small>支持多选，推荐 macOS 使用 Ctrl+Shift（不与系统 Ctrl+Space 或大写字母冲突）</small></div>
         <div class="check-group">
           <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl_space" /> Ctrl + 空格键</label>
-          <label class="check-item"><input type="checkbox" id="toggle_lang_shift" /> Shift</label>
-          <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl" /> Ctrl</label>
+          <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl_shift" /> Ctrl + Shift</label>
+          <label class="check-item"><input type="checkbox" id="toggle_lang_shift" /> 单按 Shift</label>
+          <label class="check-item"><input type="checkbox" id="toggle_lang_ctrl" /> 单按 Ctrl</label>
         </div>
       </div>
       <div class="row">
@@ -685,6 +686,7 @@ function hydrateUI() {
   document.getElementById("enable_vmode").checked = state.enable_vmode;
 
   document.getElementById("toggle_lang_ctrl_space").checked = state.keymap.toggle_lang_ctrl_space;
+  document.getElementById("toggle_lang_ctrl_shift").checked = !!state.keymap.toggle_lang_ctrl_shift;
   document.getElementById("toggle_lang_shift").checked = state.keymap.toggle_lang_shift;
   document.getElementById("toggle_lang_ctrl").checked = state.keymap.toggle_lang_ctrl;
   document.getElementById("toggle_fullwidth_shift_space").checked = state.keymap.toggle_fullwidth_shift_space;
@@ -736,6 +738,7 @@ function collectToToml() {
     `toggle_punctuation = "${esc(state.keymap.toggle_punctuation)}"`,
     `toggle_traditional = "${esc(state.keymap.toggle_traditional || "")}"`,
     `toggle_lang_ctrl_space = ${state.keymap.toggle_lang_ctrl_space}`,
+    `toggle_lang_ctrl_shift = ${!!state.keymap.toggle_lang_ctrl_shift}`,
     `toggle_lang_shift = ${state.keymap.toggle_lang_shift}`,
     `toggle_lang_ctrl = ${state.keymap.toggle_lang_ctrl}`,
     `toggle_fullwidth_shift_space = ${state.keymap.toggle_fullwidth_shift_space}`,
@@ -789,7 +792,7 @@ document.getElementById("page_size").oninput = e => {
   document.getElementById(id).onchange = e => { state[id] = e.target.checked; };
 });
 [
-  "toggle_lang_ctrl_space", "toggle_lang_shift", "toggle_lang_ctrl",
+  "toggle_lang_ctrl_space", "toggle_lang_ctrl_shift", "toggle_lang_shift", "toggle_lang_ctrl",
   "toggle_fullwidth_shift_space", "page_comma_period", "page_minus_equal", "page_brackets"
 ].forEach(id => {
   document.getElementById(id).onchange = e => { state.keymap[id] = e.target.checked; };

@@ -162,6 +162,8 @@ pub struct Keymap {
     pub composing_bindings: HashMap<KeyChord, Action>,
     /// Tap-only modifier keys (pressed & released with no other key in between), e.g. LeftShift -> ToggleLanguage.
     pub tap_modifier_bindings: HashMap<KeyCode, Action>,
+    /// Optional solo `Ctrl+Shift` chord (pressed & released with no other key in between).
+    pub ctrl_shift_action: Option<Action>,
     /// Internal tracker for clean Shift-tap detection.
     pending_tap: Option<KeyCode>,
 }
@@ -214,6 +216,7 @@ impl Default for Keymap {
             global_bindings,
             composing_bindings,
             tap_modifier_bindings,
+            ctrl_shift_action: None,
             pending_tap: None,
         }
     }
