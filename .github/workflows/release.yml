@@ -19,7 +19,6 @@ on:
       custom_version:
         description: "Explicit version when bump=custom (e.g. 0.2.0-beta.1)"
         required: false
-        default: ""
         type: string
       dict_profile:
         description: "Dictionary source profile for azpinyin.azdict"
@@ -193,16 +192,14 @@ jobs:
       - name: Build Windows NSIS installer
         shell: pwsh
         run: |
-          $argsList = @(
-            "-ExecutionPolicy", "Bypass",
-            "-File", "scripts\build-windows-installer.ps1",
-            "-Release",
-            "-Version", "${{ needs.build-dict.outputs.version }}"
-          )
-          if ("${{ needs.build-dict.outputs.include_gram }}" -eq "true") {
-            $argsList += "-IncludeGram"
+          $params = @{
+            Release = $true
+            Version = "${{ needs.build-dict.outputs.version }}"
           }
-          & powershell @argsList
+          if ("${{ needs.build-dict.outputs.include_gram }}" -eq "true") {
+            $params.IncludeGram = $true
+          }
+          & .\scripts\build-windows-installer.ps1 @params
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows installer artifact
@@ -231,12 +228,15 @@ jobs:
           path: data
 
       - name: Import Apple Developer signing certificates (if secrets configured)
-        if: env.MACOS_CERT_P12_BASE64 != ''
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         shell: bash
         run: |
+          if [[ -z "$MACOS_CERT_P12_BASE64" ]]; then
+            echo "No Apple Developer certificate secret configured; using ad-hoc codesign."
+            exit 0
+          fi
           KEYCHAIN_PATH="$RUNNER_TEMP/azpinyin-signing.keychain-db"
           KEYCHAIN_PASS="$(uuidgen)"
           echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
