@@ -532,26 +532,26 @@ struct GramCatalogEntry {
 const GRAM_CATALOG: &[GramCatalogEntry] = &[
     GramCatalogEntry {
         id: "wanxiang-lts-zh-hans",
-        name: "万象 LTS 简体增强模型（推荐）",
+        name: "万象 LTS 简体增强模型（推荐 · CC BY 4.0）",
         filename: "wanxiang-lts-zh-hans.gram",
         approx_bytes: 384_000_000,
-        desc: "大规模现代中文语料训练，整句与现代口语极佳；零拷贝 mmap 仅占 ~1-2 MB 私有内存",
+        desc: "大规模现代中文语料训练（amzxyz/RIME-LMDG，CC BY 4.0），整句与现代口语极佳；零拷贝 mmap 仅占 ~1-2 MB 私有内存",
         url: "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram",
     },
     GramCatalogEntry {
         id: "wanxiang-lts-zh-hant",
-        name: "万象 LTS 繁体增强模型",
+        name: "万象 LTS 繁体增强模型（CC BY 4.0）",
         filename: "wanxiang-lts-zh-hant.gram",
         approx_bytes: 185_000_000,
-        desc: "面向繁体中文语境的万象 LTS 语法模型（按需下载）",
+        desc: "面向繁体中文语境的万象 LTS 语法模型（amzxyz/RIME-LMDG，CC BY 4.0，按需下载）",
         url: "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hant.gram",
     },
     GramCatalogEntry {
         id: "rime-essay-zh-hans",
-        name: "Rime 官方轻量模型（zh-hans-t-essay-bgw）",
+        name: "Rime 官方轻量模型（LGPL-3.0）",
         filename: "zh-hans-t-essay-bgw.gram",
         approx_bytes: 40_925_228,
-        desc: "经典轻量八股文语法模型，体积仅约 39 MB，下载最快",
+        desc: "经典轻量八股文语法模型（lotem/rime-octagram-data，LGPL-3.0），体积仅约 39 MB，下载最快",
         url: "https://github.com/lotem/rime-octagram-data/releases/latest/download/zh-hans-t-essay-bgw.gram",
     },
 ];

@@ -2,7 +2,7 @@
 name = "azpinyin-settings"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 azpinyin-config = { path = "../azpinyin-config" }

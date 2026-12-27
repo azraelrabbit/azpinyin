@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 13px; line-height: 1.65; color: #1f2328; margin: 12px 16px; }
+  h2 { font-size: 17px; margin: 0 0 10px 0; }
+  ul { padding-left: 20px; margin: 8px 0; }
+  li { margin: 4px 0; }
+  .hint { margin-top: 12px; color: #57606a; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h2>欢迎安装 azpinyin 中文拼音输入法</h2>
+  <p>azpinyin 是一款用 Rust 与原生 Swift IMKit 构建的轻量、离线中文拼音输入法：</p>
+  <ul>
+    <li><b>零拷贝 mmap 词库与语言模型</b>：亚毫秒启动，后台仅占 ~6–9 MB 内存；</li>
+    <li><b>按窗口独立记忆中/英文与标点</b>：切窗口不再乱跳语言状态；</li>
+    <li><b>完整中文能力</b>：全拼、简拼、模糊音、中英混输、OpenCC 简繁、V 模式与密码框自动停学；</li>
+    <li><b>原生 macOS 贴合</b>：LaunchAgent 自动保活、磨砂玻璃候选窗、Retina 模板菜单栏图标与 WKWebView 设置中心。</li>
+  </ul>
+  <p class="hint">本安装器会将输入法安装到 <code>/Library/Input Methods/AzPinyin.app</code>，并配置系统级 LaunchAgent 自动保活。</p>
+</body>
+</html>

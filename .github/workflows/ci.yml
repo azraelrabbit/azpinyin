@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Verify macOS Swift IMKit & WKWebView compilation
+        if: runner.os == 'macOS'
+        run: |
+          swiftc -O -framework Carbon -framework Cocoa -framework InputMethodKit \
+            frontends/macos-imkit/Sources/AzPinyinController.swift \
+            frontends/macos-imkit/Sources/CandidatePanel.swift \
+            -o /tmp/AzPinyin-ci-check
+          swiftc -O -framework Cocoa -framework WebKit \
+            frontends/macos-imkit/Sources/SettingsApp.swift \
+            -o /tmp/AzPinyinSettings-ci-check
+          rm -f /tmp/AzPinyin-ci-check /tmp/AzPinyinSettings-ci-check

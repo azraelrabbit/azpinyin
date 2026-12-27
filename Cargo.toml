@@ -25,7 +25,7 @@ default-members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 authors = ["azpinyin contributors"]
 
 # 统一收口 windows feature 集合，确保全 Workspace 仅编译一份 libwindows 产物，杜绝重复 .rlib 占用磁盘

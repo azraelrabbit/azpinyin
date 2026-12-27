@@ -1,0 +1,251 @@
+name: Release Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dict_profile:
+        description: "Dictionary source profile for azpinyin.azdict"
+        required: true
+        default: "tiered-rime-ice-wanxiang"
+        type: choice
+        options:
+          - tiered-rime-ice-wanxiang
+          - wanxiang-cc-by-only
+      include_gram:
+        description: "Bundle 366 MB Wanxiang .gram inside installers (full offline package)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-dict:
+    name: Build azpinyin.azdict
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      include_gram: ${{ steps.meta.outputs.include_gram }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version & options
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          echo "version=${VER:-0.1.0}" >> "$GITHUB_OUTPUT"
+          if [[ "${{ inputs.include_gram }}" == "true" ]]; then
+            echo "include_gram=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "include_gram=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build azpinyin-dict-builder
+        run: cargo build --release -p azpinyin-dict-builder
+
+      - name: Fetch upstream dictionaries & compile azpinyin.azdict
+        shell: bash
+        run: |
+          mkdir -p data/raw/wanxiang data/raw/rime-ice
+          git clone --depth 1 https://github.com/amzxyz/rime-wanxiang-data.git data/raw/wanxiang/repo
+          # Locate Wanxiang dicts directory (handles repo root `dicts/` or nested `dicts/dicts/`)
+          WX_DIR="$(find data/raw/wanxiang/repo -name 'jichu.dict.yaml' -printf '%h\n' | head -n1)"
+          if [[ -z "$WX_DIR" ]]; then
+            echo "Error: could not locate Wanxiang jichu.dict.yaml" >&2
+            exit 1
+          fi
+
+          PROFILE="${{ inputs.dict_profile || 'tiered-rime-ice-wanxiang' }}"
+          if [[ "$PROFILE" == "wanxiang-cc-by-only" ]]; then
+            echo "Building 100% CC BY 4.0 dictionary (Wanxiang only)..."
+            ./target/release/azpinyin-dict-builder --seed \
+              --rime "$WX_DIR/zi.dict.yaml@1.0" \
+              --rime "$WX_DIR/jichu.dict.yaml@1.0" \
+              --rime "$WX_DIR/duoyin.dict.yaml@0.8" \
+              --en "$WX_DIR/en.dict.yaml" \
+              --out data/azpinyin.azdict
+          else
+            echo "Building tiered dictionary (rime-ice core + Wanxiang tail)..."
+            git clone --depth 1 https://github.com/iDvel/rime-ice.git data/raw/rime-ice
+            ./target/release/azpinyin-dict-builder --seed \
+              --rime data/raw/rime-ice/cn_dicts/8105.dict.yaml@1.0 \
+              --rime data/raw/rime-ice/cn_dicts/base.dict.yaml@1.0 \
+              --rime data/raw/rime-ice/cn_dicts/ext.dict.yaml@0.6 \
+              --rime data/raw/rime-ice/cn_dicts/41448.dict.yaml@0.01 \
+              --rime "$WX_DIR/duoyin.dict.yaml@0.4" \
+              --rime "$WX_DIR/jichu.dict.yaml@0.015" \
+              --en "$WX_DIR/en.dict.yaml" \
+              --en data/raw/rime-ice/en_dicts/en.dict.yaml \
+              --en data/raw/rime-ice/en_dicts/en_ext.dict.yaml \
+              --out data/azpinyin.azdict
+          fi
+
+          if [[ "${{ steps.meta.outputs.include_gram }}" == "true" ]]; then
+            echo "Downloading Wanxiang LTS .gram (CC BY 4.0)..."
+            curl -fL --retry 3 \
+              -o data/raw/wanxiang-lts-zh-hans.gram \
+              https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram
+          fi
+
+      - name: Upload compiled dictionary bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: azdict-bundle
+          path: |
+            data/azpinyin.azdict
+            data/raw/*.gram
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows x64 Installer (.exe)
+    needs: build-dict
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: |
+          $argsList = @(
+            "-ExecutionPolicy", "Bypass",
+            "-File", "scripts\build-windows-installer.ps1",
+            "-Release",
+            "-Version", "${{ needs.build-dict.outputs.version }}"
+          )
+          if ("${{ needs.build-dict.outputs.include_gram }}" -eq "true") {
+            $argsList += "-IncludeGram"
+          }
+          & powershell @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/azpinyin-Setup-*.exe
+
+  build-macos:
+    name: Build macOS Installer (.pkg)
+    needs: build-dict
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Import Apple Developer signing certificates (if secrets configured)
+        if: env.MACOS_CERT_P12_BASE64 != ''
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        shell: bash
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/azpinyin-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Build macOS .pkg installer
+        env:
+          MACOS_SIGN_APP_ID: ${{ secrets.MACOS_SIGN_APP_ID }}
+          MACOS_SIGN_PKG_ID: ${{ secrets.MACOS_SIGN_PKG_ID }}
+        shell: bash
+        run: |
+          chmod +x scripts/build-macos-pkg.sh scripts/uninstall-macos.sh
+          PKG_ARGS=(--release --version "${{ needs.build-dict.outputs.version }}")
+          if [[ "${{ needs.build-dict.outputs.include_gram }}" == "true" ]]; then
+            PKG_ARGS+=(--include-gram)
+          fi
+          if [[ -n "$MACOS_SIGN_APP_ID" ]]; then
+            PKG_ARGS+=(--sign-app "$MACOS_SIGN_APP_ID")
+          fi
+          if [[ -n "$MACOS_SIGN_PKG_ID" ]]; then
+            PKG_ARGS+=(--sign-pkg "$MACOS_SIGN_PKG_ID")
+          fi
+          ./scripts/build-macos-pkg.sh "${PKG_ARGS[@]}"
+
+      - name: Upload macOS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/azpinyin-*.pkg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-dict, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release-assets
+
+      - name: Download macOS installer
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-installer
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*
+            THIRD_PARTY_NOTICES.md

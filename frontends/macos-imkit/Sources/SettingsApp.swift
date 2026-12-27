@@ -89,6 +89,7 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         let home = fm.homeDirectoryForCurrentUser
         let candidates: [URL] = [
             home.appendingPathComponent("Library/Application Support/azpinyin/bin/azpinyin-settings"),
+            URL(fileURLWithPath: "/Library/Application Support/azpinyin/bin/azpinyin-settings"),
             Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/azpinyin-settings"),
         ]
         return candidates.first { fm.isExecutableFile(atPath: $0.path) }

@@ -151,9 +151,26 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUse
 
 ---
 
-## macOS 一键编译、安装与卸载
+## macOS 安装包制作与安装 / 卸载
 
-> 需在 macOS 主机运行，依赖 Rust 工具链与 Xcode Command Line Tools（提供 `swiftc` 与 `codesign`）。
+> 需在 macOS 主机运行，仅依赖 Rust 工具链与系统自带 Xcode Command Line Tools（提供 `swiftc`、`codesign`、`pkgbuild`、`productbuild`，零第三方打包工具依赖）。
+
+### 1. 原生 `.pkg` 图形安装包（推荐给最终用户）
+
+```bash
+# 生成双击即可安装的原生 macOS 中文图形安装包（dist/azpinyin-0.1.0-macos-<arch>.pkg）
+./scripts/build-macos-pkg.sh
+
+# 启用 LTO + strip 优化并附带 366 MB 万象 .gram 生成全量离线包：
+./scripts/build-macos-pkg.sh --release --include-gram
+
+# 正式发布签名（可选，支持 Apple Developer ID Application / Installer 证书）：
+./scripts/build-macos-pkg.sh --release --sign-app "Developer ID Application: ..." --sign-pkg "Developer ID Installer: ..."
+```
+
+`.pkg` 安装器会将输入法部署到系统级 `/Library/Input Methods/AzPinyin.app` 与 `/Library/Application Support/azpinyin/`，写入系统级 `/Library/LaunchAgents/dev.azpinyin.daemon.plist`（在每个登录用户的 Aqua 桌面会话中自动启动并由 `launchd` `KeepAlive=true` 服务级保活，且 IMKit 端自带断连自愈拉起），各用户个人配置与自学习词库仍独立保存在 `~/Library/Application Support/azpinyin/`。卸载命令：`sudo "/Library/Application Support/azpinyin/uninstall.sh"`（加 `--purge` 同时清除个人数据）。
+
+### 2. 开发期一键编译、安装与卸载（用户级目录）
 
 ```bash
 # 一键编译并安装（默认 dev profile 已启用 opt-level=2 节省磁盘；加 --release 可启用 LTO + strip）
@@ -216,3 +233,14 @@ cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/wanxian
 
 - **可选端侧轻量神经重排插件**：基于已预留的 `Reranker` trait，以“默认关闭 + 80–120 ms 防抖异步 + 纯 CPU INT8 + 空闲自动卸载”方式接入轻量本地 ONNX 重排模型。
 - **macOS 实机验证与调优**：在 macOS 上实测 IMKit 候选窗跟随、全屏应用兼容与设置中心体验。
+
+---
+
+## 许可协议与第三方声明
+
+- **程序本体代码**：采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**，完整条款见 [LICENSE](LICENSE)。
+- **第三方词表、词典、语言模型与依赖**：严格遵循各自上游原始协议，不受 `MITNC-1.0` 附加排他条款约束（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）：
+  - **OpenCC 简繁词表**：Apache-2.0（`BYVoid/OpenCC`）
+  - **万象词库与 `.gram` 模型**：CC BY 4.0（`amzxyz/rime-wanxiang-data`、`amzxyz/RIME-LMDG`）
+  - **雾凇拼音词库（可选聚合构建输入）**：GPL-3.0（`iDvel/rime-ice`）
+  - **Rime 官方轻量 `.gram`（设置中心按需直链下载）**：LGPL-3.0（`lotem/rime-octagram-data`）

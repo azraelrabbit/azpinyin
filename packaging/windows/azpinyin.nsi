@@ -4,6 +4,7 @@
 Unicode True
 ManifestDPIAware true
 RequestExecutionLevel admin
+SetFont "Microsoft YaHei UI" 9
 
 !include "MUI2.nsh"
 !include "x64.nsh"
@@ -47,19 +48,31 @@ VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey "LegalCopyright" "MIT License (c) 2026 ${APP_PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "MIT + NO CLAUDE License (MITNC-1.0) (c) 2026 ${APP_PUBLISHER}"
 
-; MUI2 界面与图标配置
+; MUI2 界面、现代字体与品牌图片配置
 !define MUI_ABORTWARNING
 !define MUI_ICON "${REPO_ROOT}\assets\icons\azpinyin.ico"
 !define MUI_UNICON "${REPO_ROOT}\assets\icons\azpinyin.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${REPO_ROOT}\packaging\windows\wizard_sidebar.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${REPO_ROOT}\packaging\windows\wizard_sidebar.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "${REPO_ROOT}\packaging\windows\wizard_header.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP "${REPO_ROOT}\packaging\windows\wizard_header.bmp"
+!define MUI_HEADERIMAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH AspectFitHeight
+
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 ${APP_NAME}"
-!define MUI_WELCOMEPAGE_TEXT "azpinyin 是一款用 Rust 构建的轻量、离线、零拷贝中文拼音输入法：$\r$\n$\r$\n  • 零拷贝 mmap 词库与语言模型，内存仅 ~6–9 MB$\r$\n  • 按窗口独立记忆中/英文与标点状态，告别乱切换$\r$\n  • 支持全拼/简拼/模糊音/中英混输/OpenCC 简繁/V 模式$\r$\n  • 原生 Direct2D 候选框与 Windows 11 任务栏 [中][拼] 适配$\r$\n$\r$\n点击「下一步」继续安装。"
+!define MUI_WELCOMEPAGE_TEXT "轻量、离线、零拷贝 Rust 中文拼音输入法：$\r$\n$\r$\n• 零拷贝 mmap 词库与语言模型，仅占 ~6–9 MB 内存$\r$\n• 按窗口独立记忆中/英文与标点状态$\r$\n• 支持全拼、简拼、中英混输、OpenCC 简繁与 V 模式$\r$\n• 原生 Direct2D 候选框与 Windows 11 任务栏适配$\r$\n$\r$\n点击「下一步」继续安装。"
 
 !define MUI_FINISHPAGE_TITLE "azpinyin 安装完成"
-!define MUI_FINISHPAGE_TEXT "azpinyin 中文拼音输入法已成功安装并启动后台引擎！$\r$\n$\r$\n使用提示：$\r$\n  • 按 Win + Space 切换到「azpinyin 中文拼音」$\r$\n  • Ctrl + Space 切换中/英文，Ctrl + . 切换中/英标点，Ctrl + Shift + F 切换简/繁体$\r$\n  • 在「设置中心 → 词库与自学习」可一键下载万象 .gram 增强整句模型"
+!define MUI_FINISHPAGE_TEXT_LARGE
+!define MUI_FINISHPAGE_TEXT "azpinyin 已完成安装并启动后台输入法引擎。$\r$\n$\r$\n• 按 Win + Space 切换到「azpinyin 中文拼音」$\r$\n• Ctrl + Space 切中英，Ctrl + . 切标点，Ctrl + Shift + F 切简繁$\r$\n• 可在设置中心一键下载万象 .gram 增强整句模型"
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "打开 azpinyin 设置中心（推荐调整快捷键与下载 .gram 模型）"
+!define MUI_FINISHPAGE_RUN_TEXT "立即打开 azpinyin 设置中心"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchSettingsAsUser
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 
@@ -174,6 +187,7 @@ Section "!azpinyin 核心程序与中文词库" SecCore
   File "${STAGE_DIR}\azpinyin_tsf.dll"
   File "${STAGE_DIR}\azpinyin-daemon.exe"
   File "${REPO_ROOT}\LICENSE"
+  File "${REPO_ROOT}\THIRD_PARTY_NOTICES.md"
 
   SetOutPath "$INSTDIR\data"
   !ifdef HAS_AZDICT
@@ -225,10 +239,49 @@ Section "开始菜单与 UWP 搜索框候选置顶 (uiAccess)" SecUiAccess
 SectionEnd
 
 ; ---------------------------------------------------------------------------
-; 可选组件：开机静默自启
+; 可选组件：登录自启与崩溃保活（Windows 计划任务，失败时自动回退 Run 注册表）
 ; ---------------------------------------------------------------------------
-Section "开机静默自动启动" SecStartup
-  WriteRegStr HKCU "${RUN_KEY}" "azpinyin" '"$INSTDIR\azpinyin-daemon.exe"'
+Section "登录自动启动与崩溃保活（推荐）" SecStartup
+  ${DisableX64FSRedirection}
+  DetailPrint "正在注册 Windows 计划任务（登录自启 + 崩溃自动重启）..."
+
+  ; 生成 UTF-16LE 计划任务 XML（支持任意中文安装路径、无电池限制、无限运行、失败自动重启）
+  FileOpen $R0 "$TEMP\azpinyin-task.xml" w
+  FileWriteUTF16LE /BOM $R0 '<?xml version="1.0" encoding="UTF-16"?>$\r$\n'
+  FileWriteUTF16LE $R0 '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">$\r$\n'
+  FileWriteUTF16LE $R0 '  <RegistrationInfo><Description>azpinyin 中文拼音输入法后台引擎（登录自启与崩溃保活）</Description></RegistrationInfo>$\r$\n'
+  FileWriteUTF16LE $R0 '  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>$\r$\n'
+  FileWriteUTF16LE $R0 '  <Principals><Principal id="Author"><GroupId>S-1-5-32-545</GroupId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>$\r$\n'
+  FileWriteUTF16LE $R0 '  <Settings>$\r$\n'
+  FileWriteUTF16LE $R0 '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>$\r$\n'
+  FileWriteUTF16LE $R0 '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>$\r$\n'
+  FileWriteUTF16LE $R0 '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>$\r$\n'
+  FileWriteUTF16LE $R0 '    <AllowHardTerminate>true</AllowHardTerminate>$\r$\n'
+  FileWriteUTF16LE $R0 '    <StartWhenAvailable>true</StartWhenAvailable>$\r$\n'
+  FileWriteUTF16LE $R0 '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>$\r$\n'
+  FileWriteUTF16LE $R0 '    <AllowStartOnDemand>true</AllowStartOnDemand>$\r$\n'
+  FileWriteUTF16LE $R0 '    <Enabled>true</Enabled>$\r$\n'
+  FileWriteUTF16LE $R0 '    <Hidden>false</Hidden>$\r$\n'
+  FileWriteUTF16LE $R0 '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>$\r$\n'
+  FileWriteUTF16LE $R0 '    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>$\r$\n'
+  FileWriteUTF16LE $R0 '  </Settings>$\r$\n'
+  FileWriteUTF16LE $R0 '  <Actions Context="Author"><Exec><Command>$INSTDIR\azpinyin-daemon.exe</Command><WorkingDirectory>$INSTDIR</WorkingDirectory></Exec></Actions>$\r$\n'
+  FileWriteUTF16LE $R0 '</Task>$\r$\n'
+  FileClose $R0
+
+  nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Create /TN "\azpinyin\AzPinyinDaemon" /XML "$TEMP\azpinyin-task.xml" /F'
+  Pop $0
+  Pop $1
+  Delete "$TEMP\azpinyin-task.xml"
+
+  ${If} $0 == 0
+    ; 计划任务注册成功，清理旧版 HKCU\Run 避免重复启动
+    DeleteRegValue HKCU "${RUN_KEY}" "azpinyin"
+  ${Else}
+    DetailPrint "计划任务注册失败（返回码 $0），回退到当前用户启动项..."
+    WriteRegStr HKCU "${RUN_KEY}" "azpinyin" '"$INSTDIR\azpinyin-daemon.exe"'
+  ${EndIf}
+  ${EnableX64FSRedirection}
 SectionEnd
 
 ; ---------------------------------------------------------------------------
@@ -286,7 +339,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装 azpinyin 后台引擎、原生 WebView2 设置中心、Windows TSF 文本服务及现代中文词典（必选）。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecUiAccess} "为后台引擎启用 uiAccess=true 并自动签发本机受信任代码签名证书，使候选窗可在 Windows 11 开始菜单搜索框与高权限窗口上方置顶显示（如遇域策略限制会自动回退标准模式）。"
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "登录 Windows 时静默自动启动 azpinyin 后台输入法引擎。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "通过 Windows 计划任务在用户登录时静默启动后台引擎并在异常退出时自动重启（不受电池供电限制，且 TSF 端自带断连秒级自愈拉起）。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "在开始菜单中创建「azpinyin 设置中心」「启动引擎」与「卸载」快捷方式。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
@@ -326,7 +379,10 @@ Section "Uninstall"
     Pop $1
   ${EndIf}
 
-  ; 移除开机自启、开始菜单快捷方式与控制面板卸载项
+  ; 移除计划任务、开机自启、开始菜单快捷方式与控制面板卸载项
+  nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /TN "\azpinyin\AzPinyinDaemon" /F'
+  Pop $0
+  Pop $1
   DeleteRegValue HKCU "${RUN_KEY}" "azpinyin"
   DeleteRegKey HKLM "${UNINST_KEY}"
 
@@ -342,6 +398,7 @@ Section "Uninstall"
   Delete /REBOOTOK "$INSTDIR\azpinyin-daemon.exe"
   Delete /REBOOTOK "$INSTDIR\azpinyin-settings.exe"
   Delete /REBOOTOK "$INSTDIR\LICENSE"
+  Delete /REBOOTOK "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete /REBOOTOK "$INSTDIR\Uninstall.exe"
   Delete /REBOOTOK "$INSTDIR\*.old.*"
   Delete /REBOOTOK "$INSTDIR\data\azpinyin.azdict"

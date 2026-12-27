@@ -11,6 +11,7 @@ final class UnixIpcClient {
     private var fd: Int32 = -1
     private var readBuf: [UInt8] = []
     private let socketPath: String
+    private static var lastReviveTime: TimeInterval = 0
 
     init() {
         let user = ProcessInfo.processInfo.environment["USER"]
@@ -74,6 +75,38 @@ final class UnixIpcClient {
         return true
     }
 
+    /// Self-healing auto-revive if `azpinyin-daemon` was killed or LaunchAgent hasn't restarted yet.
+    /// Rate-limited to once every 3 seconds; supports both per-user and system-wide `.pkg` installs.
+    private func tryReviveDaemon() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - Self.lastReviveTime < 3.0 {
+            return false
+        }
+        Self.lastReviveTime = now
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let candidates: [URL] = [
+            home.appendingPathComponent("Library/Application Support/azpinyin/bin/azpinyin-daemon"),
+            URL(fileURLWithPath: "/Library/Application Support/azpinyin/bin/azpinyin-daemon"),
+        ]
+        guard let bin = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) }) else {
+            return false
+        }
+        let proc = Process()
+        proc.executableURL = bin
+        proc.currentDirectoryURL = bin.deletingLastPathComponent().deletingLastPathComponent()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     private func writeAll(_ bytes: [UInt8]) -> Bool {
         var offset = 0
         return bytes.withUnsafeBytes { raw in
@@ -113,8 +146,15 @@ final class UnixIpcClient {
 
     func sendLine(_ line: String) -> String? {
         let data = Array(line.utf8)
-        for _ in 0..<2 {
-            guard ensureConnected() else { return nil }
+        for attempt in 0..<2 {
+            if !ensureConnected() {
+                if attempt == 0 && tryReviveDaemon() {
+                    usleep(50_000)
+                    if !ensureConnected() { return nil }
+                } else {
+                    return nil
+                }
+            }
             if !writeAll(data) {
                 disconnect()
                 continue
