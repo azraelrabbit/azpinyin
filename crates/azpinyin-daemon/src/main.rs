@@ -419,6 +419,7 @@ fn theme_to_model(t: &Theme) -> ThemeModel {
         highlight_text: t.highlight_text.to_hex(),
         badge_bg: t.badge_bg.to_hex(),
         badge_text: t.badge_text.to_hex(),
+        show_preedit_in_popup: t.show_preedit_in_popup,
     }
 }
 

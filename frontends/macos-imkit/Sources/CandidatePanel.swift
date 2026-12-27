@@ -3,6 +3,7 @@ import Cocoa
 struct PanelTheme {
     var id: String = "fluent_dark"
     var isVertical: Bool = false
+    var showPreeditInPopup: Bool = false
     var fontFamily: String = "PingFang SC"
     var fontSize: CGFloat = 16.0
     var preeditFontSize: CGFloat = 13.5
@@ -44,6 +45,9 @@ struct PanelTheme {
         if let c = parseHexColor(wireUnesc(String(parts[17]))) { t.highlightText = c }
         if let c = parseHexColor(wireUnesc(String(parts[18]))) { t.badgeBg = c }
         if let c = parseHexColor(wireUnesc(String(parts[19]))) { t.badgeText = c }
+        if parts.count >= 21 {
+            t.showPreeditInPopup = parts[20] == "1"
+        }
         return t
     }
 }
@@ -290,12 +294,14 @@ private final class CandidateContentView: NSView {
         self.hasPrevPage = hasPrevPage
         self.hasNextPage = hasNextPage
 
+        let showHeader = theme.showPreeditInPopup || items.isEmpty
+        let hasPager = hasPrevPage || hasNextPage
         let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
         let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
         let badgeW = badgeSz.width + 12
         let headerH = max(20, max(preSz.height, badgeSz.height + 4))
-        let pagerW: CGFloat = (hasPrevPage || hasNextPage) ? 42 : 0
-        let headerRowW = preSz.width + 16 + pagerW + badgeW
+        let pagerW: CGFloat = hasPager ? 42 : 0
+        let headerRowW: CGFloat = showHeader ? (preSz.width + 16 + pagerW + badgeW) : 0
 
         var candsW: CGFloat = 0
         var candsH: CGFloat = 0
@@ -319,11 +325,21 @@ private final class CandidateContentView: NSView {
             }
         }
 
+        let inlinePagerW: CGFloat = (!showHeader && hasPager && !theme.isVertical) ? 38 : 0
+        let footerPagerH: CGFloat = (!showHeader && hasPager && theme.isVertical) ? 22 : 0
+        let padY: CGFloat = showHeader ? theme.paddingY : min(theme.paddingY, 6.5)
+
+        let minContentW: CGFloat = showHeader ? 150 : 88
         let maxContentW = max(240, maxWidth - theme.paddingX * 2)
-        let contentW = min(maxContentW, max(150, max(headerRowW, candsW)))
+        let contentW = min(maxContentW, max(minContentW, max(headerRowW, candsW + inlinePagerW)))
         let width = ceil(contentW + theme.paddingX * 2)
-        let sepGap: CGFloat = items.isEmpty ? 0 : 8
-        let height = ceil(theme.paddingY * 2 + headerH + sepGap + candsH)
+        let height: CGFloat
+        if showHeader {
+            let sepGap: CGFloat = items.isEmpty ? 0 : 8
+            height = ceil(padY * 2 + headerH + sepGap + candsH)
+        } else {
+            height = ceil(padY * 2 + candsH + footerPagerH)
+        }
         needsDisplay = true
         return NSSize(width: width, height: height)
     }
@@ -367,65 +383,73 @@ private final class CandidateContentView: NSView {
         NSGraphicsContext.saveGraphicsState()
         cardPath.addClip()
 
+        let showHeader = theme.showPreeditInPopup || items.isEmpty
+        let hasPager = hasPrevPage || hasNextPage
         let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
         let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
         let badgeW = badgeSz.width + 12
         let headerH = max(20, max(preSz.height, badgeSz.height + 4))
-        let badgeX = bounds.width - theme.paddingX - badgeW
-        let pagerW: CGFloat = (hasPrevPage || hasNextPage) ? 42 : 0
+        let padY: CGFloat = showHeader ? theme.paddingY : min(theme.paddingY, 6.5)
 
-        // Preedit (clipped to avoid overlapping badge)
-        let preMaxW = max(40, badgeX - pagerW - theme.paddingX - 10)
-        let preRect = NSRect(x: theme.paddingX, y: theme.paddingY + 1, width: preMaxW, height: headerH)
-        let prePara = NSMutableParagraphStyle()
-        prePara.lineBreakMode = .byTruncatingMiddle
-        (preedit as NSString).draw(
-            in: preRect,
-            withAttributes: [
-                .font: preFont,
-                .foregroundColor: theme.preeditText,
-                .paragraphStyle: prePara,
-            ]
-        )
-
-        // Pager arrows ‹ ›
         prevRect = nil
         nextRect = nil
-        if hasPrevPage || hasNextPage {
-            let pRect = NSRect(x: badgeX - 38, y: theme.paddingY, width: 17, height: headerH)
-            let nRect = NSRect(x: badgeX - 20, y: theme.paddingY, width: 17, height: headerH)
-            if hasPrevPage { prevRect = pRect }
-            if hasNextPage { nextRect = nRect }
-            ("‹" as NSString).draw(
-                at: NSPoint(x: pRect.minX + 4, y: pRect.minY + 1),
+
+        if showHeader {
+            let badgeX = bounds.width - theme.paddingX - badgeW
+            let pagerW: CGFloat = hasPager ? 42 : 0
+
+            // Preedit (clipped to avoid overlapping badge)
+            let preMaxW = max(40, badgeX - pagerW - theme.paddingX - 10)
+            let preRect = NSRect(x: theme.paddingX, y: padY + 1, width: preMaxW, height: headerH)
+            let prePara = NSMutableParagraphStyle()
+            prePara.lineBreakMode = .byTruncatingMiddle
+            (preedit as NSString).draw(
+                in: preRect,
                 withAttributes: [
-                    .font: badgeFont,
-                    .foregroundColor: hasPrevPage ? theme.preeditText : theme.commentText,
+                    .font: preFont,
+                    .foregroundColor: theme.preeditText,
+                    .paragraphStyle: prePara,
                 ]
             )
-            ("›" as NSString).draw(
-                at: NSPoint(x: nRect.minX + 4, y: nRect.minY + 1),
-                withAttributes: [
-                    .font: badgeFont,
-                    .foregroundColor: hasNextPage ? theme.preeditText : theme.commentText,
-                ]
+
+            // Pager arrows ‹ ›
+            if hasPager {
+                let pRect = NSRect(x: badgeX - 38, y: padY, width: 17, height: headerH)
+                let nRect = NSRect(x: badgeX - 20, y: padY, width: 17, height: headerH)
+                if hasPrevPage { prevRect = pRect }
+                if hasNextPage { nextRect = nRect }
+                ("‹" as NSString).draw(
+                    at: NSPoint(x: pRect.minX + 4, y: pRect.minY + 1),
+                    withAttributes: [
+                        .font: badgeFont,
+                        .foregroundColor: hasPrevPage ? theme.preeditText : theme.commentText,
+                    ]
+                )
+                ("›" as NSString).draw(
+                    at: NSPoint(x: nRect.minX + 4, y: nRect.minY + 1),
+                    withAttributes: [
+                        .font: badgeFont,
+                        .foregroundColor: hasNextPage ? theme.preeditText : theme.commentText,
+                    ]
+                )
+            }
+
+            // Mode badge pill
+            let badgeRect = NSRect(x: badgeX, y: padY, width: badgeW, height: headerH - 1)
+            theme.badgeBg.setFill()
+            NSBezierPath(roundedRect: badgeRect, xRadius: 4, yRadius: 4).fill()
+            (badge as NSString).draw(
+                at: NSPoint(x: badgeRect.minX + 6, y: badgeRect.minY + (badgeRect.height - badgeSz.height) / 2),
+                withAttributes: [.font: badgeFont, .foregroundColor: theme.badgeText]
             )
         }
-
-        // Mode badge pill
-        let badgeRect = NSRect(x: badgeX, y: theme.paddingY, width: badgeW, height: headerH - 1)
-        theme.badgeBg.setFill()
-        NSBezierPath(roundedRect: badgeRect, xRadius: 4, yRadius: 4).fill()
-        (badge as NSString).draw(
-            at: NSPoint(x: badgeRect.minX + 6, y: badgeRect.minY + (badgeRect.height - badgeSz.height) / 2),
-            withAttributes: [.font: badgeFont, .foregroundColor: theme.badgeText]
-        )
 
         // Candidates (horizontal or vertical)
         itemHitBoxes.removeAll(keepingCapacity: true)
         var curX = theme.paddingX
-        var curY = theme.paddingY + headerH + 8
+        var curY = showHeader ? (padY + headerH + 8) : padY
         let fullRowW = bounds.width - theme.paddingX * 2
+        var maxRowH: CGFloat = 0
 
         for (idx, item) in items.enumerated() {
             let main = "\(item.0). \(item.1)"
@@ -433,6 +457,7 @@ private final class CandidateContentView: NSView {
             let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
             let itemW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
             let itemH = max(mainSz.height, cmtSz.height) + 8
+            maxRowH = max(maxRowH, itemH)
             let boxW = theme.isVertical ? fullRowW : itemW
             let pill = NSRect(x: curX, y: curY, width: boxW, height: itemH)
             itemHitBoxes.append((pill, idx, item.0))
@@ -460,6 +485,32 @@ private final class CandidateContentView: NSView {
             } else {
                 curX += itemW + theme.itemGap
             }
+        }
+
+        if !showHeader && hasPager {
+            let pagerY: CGFloat = theme.isVertical ? curY : padY
+            let pagerH: CGFloat = theme.isVertical ? 20 : max(20, maxRowH)
+            let rightEdge = bounds.width - theme.paddingX
+            let pRect = NSRect(x: rightEdge - 34, y: pagerY, width: 17, height: pagerH)
+            let nRect = NSRect(x: rightEdge - 17, y: pagerY, width: 17, height: pagerH)
+            if hasPrevPage { prevRect = pRect }
+            if hasNextPage { nextRect = nRect }
+            let arrowSz = ("‹" as NSString).size(withAttributes: [.font: badgeFont])
+            let arrowY = pagerY + (pagerH - arrowSz.height) / 2
+            ("‹" as NSString).draw(
+                at: NSPoint(x: pRect.minX + 4, y: arrowY),
+                withAttributes: [
+                    .font: badgeFont,
+                    .foregroundColor: hasPrevPage ? theme.preeditText : theme.commentText,
+                ]
+            )
+            ("›" as NSString).draw(
+                at: NSPoint(x: nRect.minX + 4, y: arrowY),
+                withAttributes: [
+                    .font: badgeFont,
+                    .foregroundColor: hasNextPage ? theme.preeditText : theme.commentText,
+                ]
+            )
         }
 
         NSGraphicsContext.restoreGraphicsState()

@@ -61,10 +61,13 @@ struct MeasuredItem {
 struct LayoutPlan {
     width_dip: f32,
     height_dip: f32,
+    pad_y: f32,
+    show_header: bool,
     header_h: f32,
     preedit_w: f32,
     badge_text: String,
     badge_w: f32,
+    cands_h: f32,
     items: Vec<MeasuredItem>,
 }
 
@@ -201,12 +204,14 @@ impl RendererState {
             });
         }
 
-        let pager_w = if self.model.has_prev_page || self.model.has_next_page {
-            42.0
+        let show_header = t.show_preedit_in_popup || items.is_empty();
+        let has_pager = self.model.has_prev_page || self.model.has_next_page;
+        let pager_w = if has_pager { 40.0 } else { 0.0 };
+        let header_row_w = if show_header {
+            pre_w + 16.0 + pager_w + badge_w
         } else {
             0.0
         };
-        let header_row_w = pre_w + 16.0 + pager_w + badge_w;
         let (cands_w, cands_h) = match t.layout {
             CandidateLayout::Horizontal => {
                 let mut total_w = 0.0f32;
@@ -234,20 +239,45 @@ impl RendererState {
             }
         };
 
+        let inline_pager_w = if !show_header && has_pager && t.layout == CandidateLayout::Horizontal
+        {
+            38.0
+        } else {
+            0.0
+        };
+        let footer_pager_h = if !show_header && has_pager && t.layout == CandidateLayout::Vertical {
+            22.0
+        } else {
+            0.0
+        };
+
+        let min_content_w = if show_header { 150.0 } else { 88.0 };
         let content_w = header_row_w
-            .max(cands_w)
-            .clamp(150.0, self.max_content_w_dip.max(480.0));
+            .max(cands_w + inline_pager_w)
+            .clamp(min_content_w, self.max_content_w_dip.max(480.0));
         let width_dip = (content_w + t.padding_x * 2.0).ceil();
-        let sep_gap = if items.is_empty() { 0.0 } else { 8.0 };
-        let height_dip = (t.padding_y * 2.0 + header_h + sep_gap + cands_h).ceil();
+        let pad_y = if show_header {
+            t.padding_y
+        } else {
+            t.padding_y.min(6.5)
+        };
+        let height_dip = if show_header {
+            let sep_gap = if items.is_empty() { 0.0 } else { 8.0 };
+            (pad_y * 2.0 + header_h + sep_gap + cands_h).ceil()
+        } else {
+            (pad_y * 2.0 + cands_h + footer_pager_h).ceil()
+        };
 
         LayoutPlan {
             width_dip,
             height_dip,
+            pad_y,
+            show_header,
             header_h,
             preedit_w: pre_w,
             badge_text,
             badge_w,
+            cands_h,
             items,
         }
     }
@@ -286,44 +316,152 @@ impl RendererState {
                 rt.DrawRoundedRectangle(&card_rect, &border_brush, 1.0, None);
             }
 
-            // Preedit text (left)
-            if let Ok(pre_brush) = make_brush(rt, t.preedit_text) {
-                if let Ok(layout) = make_text_layout(
-                    &self.dwrite_factory,
-                    &self.preedit_format,
-                    &self.model.preedit,
-                    plan.preedit_w + 4.0,
-                    plan.header_h,
-                ) {
-                    rt.DrawTextLayout(
-                        Vector2 {
-                            X: t.padding_x,
-                            Y: t.padding_y + 1.0,
-                        },
-                        &layout,
-                        &pre_brush,
-                        Default::default(),
-                    );
-                }
-            }
-
-            // Language & Punctuation badge (top-right pill)
-            let badge_x = plan.width_dip - t.padding_x - plan.badge_w;
             self.prev_rect = None;
             self.next_rect = None;
+            let has_pager = self.model.has_prev_page || self.model.has_next_page;
 
-            if self.model.has_prev_page || self.model.has_next_page {
+            if plan.show_header {
+                // Preedit text (left)
+                if let Ok(pre_brush) = make_brush(rt, t.preedit_text) {
+                    if let Ok(layout) = make_text_layout(
+                        &self.dwrite_factory,
+                        &self.preedit_format,
+                        &self.model.preedit,
+                        plan.preedit_w + 4.0,
+                        plan.header_h,
+                    ) {
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: t.padding_x,
+                                Y: plan.pad_y + 1.0,
+                            },
+                            &layout,
+                            &pre_brush,
+                            Default::default(),
+                        );
+                    }
+                }
+
+                // Language & Punctuation badge (top-right pill)
+                let badge_x = plan.width_dip - t.padding_x - plan.badge_w;
+
+                if has_pager {
+                    let prev_r = D2D_RECT_F {
+                        left: badge_x - 38.0,
+                        top: plan.pad_y,
+                        right: badge_x - 21.0,
+                        bottom: plan.pad_y + plan.header_h,
+                    };
+                    let next_r = D2D_RECT_F {
+                        left: badge_x - 20.0,
+                        top: plan.pad_y,
+                        right: badge_x - 3.0,
+                        bottom: plan.pad_y + plan.header_h,
+                    };
+                    if self.model.has_prev_page {
+                        self.prev_rect = Some(prev_r);
+                    }
+                    if self.model.has_next_page {
+                        self.next_rect = Some(next_r);
+                    }
+                    if let Ok(active_b) = make_brush(rt, t.preedit_text) {
+                        if let Ok(muted_b) = make_brush(rt, t.comment_text) {
+                            if let Ok(l) = make_text_layout(
+                                &self.dwrite_factory,
+                                &self.badge_format,
+                                "‹",
+                                16.0,
+                                plan.header_h,
+                            ) {
+                                rt.DrawTextLayout(
+                                    Vector2 {
+                                        X: prev_r.left + 4.0,
+                                        Y: prev_r.top + 1.0,
+                                    },
+                                    &l,
+                                    if self.model.has_prev_page {
+                                        &active_b
+                                    } else {
+                                        &muted_b
+                                    },
+                                    Default::default(),
+                                );
+                            }
+                            if let Ok(l) = make_text_layout(
+                                &self.dwrite_factory,
+                                &self.badge_format,
+                                "›",
+                                16.0,
+                                plan.header_h,
+                            ) {
+                                rt.DrawTextLayout(
+                                    Vector2 {
+                                        X: next_r.left + 4.0,
+                                        Y: next_r.top + 1.0,
+                                    },
+                                    &l,
+                                    if self.model.has_next_page {
+                                        &active_b
+                                    } else {
+                                        &muted_b
+                                    },
+                                    Default::default(),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let badge_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: badge_x,
+                        top: plan.pad_y,
+                        right: badge_x + plan.badge_w,
+                        bottom: plan.pad_y + plan.header_h - 1.0,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                if let Ok(bg_b) = make_brush(rt, t.badge_bg) {
+                    rt.FillRoundedRectangle(&badge_rect, &bg_b);
+                }
+                if let Ok(txt_b) = make_brush(rt, t.badge_text) {
+                    if let Ok(layout) = make_text_layout(
+                        &self.dwrite_factory,
+                        &self.badge_format,
+                        &plan.badge_text,
+                        plan.badge_w,
+                        plan.header_h,
+                    ) {
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: badge_x + 6.0,
+                                Y: plan.pad_y + 2.0,
+                            },
+                            &layout,
+                            &txt_b,
+                            Default::default(),
+                        );
+                    }
+                }
+            } else if has_pager {
+                // Sleek single-row / compact mode pager arrows (inline right for horizontal, bottom right for vertical)
+                let (pager_top, pager_h) = match t.layout {
+                    CandidateLayout::Horizontal => (plan.pad_y, plan.cands_h.max(20.0)),
+                    CandidateLayout::Vertical => (plan.pad_y + plan.cands_h + 2.0, 20.0),
+                };
+                let right_edge = plan.width_dip - t.padding_x;
                 let prev_r = D2D_RECT_F {
-                    left: badge_x - 38.0,
-                    top: t.padding_y,
-                    right: badge_x - 21.0,
-                    bottom: t.padding_y + plan.header_h,
+                    left: right_edge - 34.0,
+                    top: pager_top,
+                    right: right_edge - 17.0,
+                    bottom: pager_top + pager_h,
                 };
                 let next_r = D2D_RECT_F {
-                    left: badge_x - 20.0,
-                    top: t.padding_y,
-                    right: badge_x - 3.0,
-                    bottom: t.padding_y + plan.header_h,
+                    left: right_edge - 17.0,
+                    top: pager_top,
+                    right: right_edge,
+                    bottom: pager_top + pager_h,
                 };
                 if self.model.has_prev_page {
                     self.prev_rect = Some(prev_r);
@@ -333,56 +471,50 @@ impl RendererState {
                 }
                 if let Ok(active_b) = make_brush(rt, t.preedit_text) {
                     if let Ok(muted_b) = make_brush(rt, t.comment_text) {
-                        if let Ok(l) = make_text_layout(&self.dwrite_factory, &self.badge_format, "‹", 16.0, plan.header_h) {
+                        let arrow_y = pager_top + ((pager_h - 16.0) * 0.5).max(0.0);
+                        if let Ok(l) = make_text_layout(
+                            &self.dwrite_factory,
+                            &self.badge_format,
+                            "‹",
+                            16.0,
+                            18.0,
+                        ) {
                             rt.DrawTextLayout(
-                                Vector2 { X: prev_r.left + 4.0, Y: prev_r.top + 1.0 },
+                                Vector2 {
+                                    X: prev_r.left + 4.0,
+                                    Y: arrow_y,
+                                },
                                 &l,
-                                if self.model.has_prev_page { &active_b } else { &muted_b },
+                                if self.model.has_prev_page {
+                                    &active_b
+                                } else {
+                                    &muted_b
+                                },
                                 Default::default(),
                             );
                         }
-                        if let Ok(l) = make_text_layout(&self.dwrite_factory, &self.badge_format, "›", 16.0, plan.header_h) {
+                        if let Ok(l) = make_text_layout(
+                            &self.dwrite_factory,
+                            &self.badge_format,
+                            "›",
+                            16.0,
+                            18.0,
+                        ) {
                             rt.DrawTextLayout(
-                                Vector2 { X: next_r.left + 4.0, Y: next_r.top + 1.0 },
+                                Vector2 {
+                                    X: next_r.left + 4.0,
+                                    Y: arrow_y,
+                                },
                                 &l,
-                                if self.model.has_next_page { &active_b } else { &muted_b },
+                                if self.model.has_next_page {
+                                    &active_b
+                                } else {
+                                    &muted_b
+                                },
                                 Default::default(),
                             );
                         }
                     }
-                }
-            }
-
-            let badge_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: badge_x,
-                    top: t.padding_y,
-                    right: badge_x + plan.badge_w,
-                    bottom: t.padding_y + plan.header_h - 1.0,
-                },
-                radiusX: 4.0,
-                radiusY: 4.0,
-            };
-            if let Ok(bg_b) = make_brush(rt, t.badge_bg) {
-                rt.FillRoundedRectangle(&badge_rect, &bg_b);
-            }
-            if let Ok(txt_b) = make_brush(rt, t.badge_text) {
-                if let Ok(layout) = make_text_layout(
-                    &self.dwrite_factory,
-                    &self.badge_format,
-                    &plan.badge_text,
-                    plan.badge_w,
-                    plan.header_h,
-                ) {
-                    rt.DrawTextLayout(
-                        Vector2 {
-                            X: badge_x + 6.0,
-                            Y: t.padding_y + 2.0,
-                        },
-                        &layout,
-                        &txt_b,
-                        Default::default(),
-                    );
                 }
             }
 
@@ -405,7 +537,11 @@ impl RendererState {
             };
 
             let mut cur_x = t.padding_x;
-            let mut cur_y = t.padding_y + plan.header_h + 8.0;
+            let mut cur_y = if plan.show_header {
+                plan.pad_y + plan.header_h + 8.0
+            } else {
+                plan.pad_y
+            };
             let full_row_w = plan.width_dip - t.padding_x * 2.0;
             self.item_rects.clear();
 

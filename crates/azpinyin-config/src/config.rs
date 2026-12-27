@@ -52,6 +52,7 @@ pub struct AppConfig {
     // --- Appearance / Theme ---
     pub theme_preset: String,
     pub layout: CandidateLayout,
+    pub show_preedit_in_popup: bool,
     pub font_family: String,
     pub font_size: f32,
     pub corner_radius: f32,
@@ -130,6 +131,7 @@ impl Default for AppConfig {
             key_delete_candidate: "Ctrl+Delete".to_string(),
             theme_preset: "fluent_dark".to_string(),
             layout: CandidateLayout::Horizontal,
+            show_preedit_in_popup: false,
             font_family: if cfg!(target_os = "macos") {
                 "PingFang SC".to_string()
             } else {
@@ -152,6 +154,7 @@ impl AppConfig {
     pub fn resolved_theme(&self) -> Theme {
         let mut t = Theme::preset(&self.theme_preset);
         t.layout = self.layout;
+        t.show_preedit_in_popup = self.show_preedit_in_popup;
         if !self.font_family.trim().is_empty() {
             t.font_family = self.font_family.clone();
         }
@@ -371,6 +374,7 @@ impl AppConfig {
         s.push_str("[theme]\n");
         s.push_str(&format!("preset = \"{}\"\n", esc(&self.theme_preset)));
         s.push_str(&format!("layout = \"{}\"\n", self.layout.as_str()));
+        s.push_str(&format!("show_preedit_in_popup = {}\n", self.show_preedit_in_popup));
         s.push_str(&format!("font_family = \"{}\"\n", esc(&self.font_family)));
         s.push_str(&format!("font_size = {:.1}\n", self.font_size));
         s.push_str(&format!("corner_radius = {:.1}\n", self.corner_radius));
@@ -554,6 +558,9 @@ impl AppConfig {
                 "theme" => match key.as_str() {
                     "preset" => cfg.theme_preset = val,
                     "layout" => cfg.layout = CandidateLayout::parse(&val),
+                    "show_preedit_in_popup" => {
+                        cfg.show_preedit_in_popup = parse_bool(&val, cfg.show_preedit_in_popup)
+                    }
                     "font_family" => cfg.font_family = val,
                     "font_size" => {
                         if let Ok(f) = val.parse::<f32>() {

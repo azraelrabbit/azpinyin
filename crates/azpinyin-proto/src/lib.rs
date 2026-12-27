@@ -82,6 +82,7 @@ pub struct ThemeModel {
     pub highlight_text: String,
     pub badge_bg: String,
     pub badge_text: String,
+    pub show_preedit_in_popup: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,7 +427,7 @@ impl PopupModel {
 impl ThemeModel {
     pub fn encode_line(&self) -> String {
         format!(
-            "THEME\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "THEME\t{}\t{}\t{}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             wire_esc(&self.id),
             wire_esc(&self.layout),
             wire_esc(&self.font_family),
@@ -446,6 +447,7 @@ impl ThemeModel {
             wire_esc(&self.highlight_text),
             wire_esc(&self.badge_bg),
             wire_esc(&self.badge_text),
+            if self.show_preedit_in_popup { 1 } else { 0 },
         )
     }
 
@@ -475,6 +477,7 @@ impl ThemeModel {
             highlight_text: wire_unesc(parts[17]),
             badge_bg: wire_unesc(parts[18]),
             badge_text: wire_unesc(parts[19]),
+            show_preedit_in_popup: parts.get(20).is_some_and(|v| *v == "1"),
         })
     }
 }
@@ -655,6 +658,7 @@ mod tests {
                 highlight_text: "#FFFFFF".to_string(),
                 badge_bg: "#2E3440".to_string(),
                 badge_text: "#AECBFA".to_string(),
+                show_preedit_in_popup: false,
             }),
             DaemonResponse::Status {
                 chinese: true,

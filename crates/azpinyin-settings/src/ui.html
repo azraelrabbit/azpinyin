@@ -162,6 +162,10 @@
         </select>
       </div>
       <div class="row">
+        <div class="row-info">候选窗顶部显示拼音栏<small>默认关闭（同微软拼音 / macOS 原生极简单行候选框）；如在部分不支持内嵌拼音的旧软件/游戏中使用可开启</small></div>
+        <label class="switch"><input type="checkbox" id="theme_show_preedit" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
         <div class="row-info">字体名称</div>
         <input type="text" id="theme_font_family" />
       </div>
@@ -594,6 +598,7 @@ function currentPresetObj() {
 function syncThemeInputs() {
   const p = currentPresetObj();
   document.getElementById("theme_layout").value = state.theme.layout;
+  document.getElementById("theme_show_preedit").checked = !!state.theme.show_preedit_in_popup;
   document.getElementById("theme_font_family").value = state.theme.font_family;
   document.getElementById("theme_font_size").value = state.theme.font_size;
   document.getElementById("theme_corner_radius").value = state.theme.corner_radius;
@@ -614,6 +619,12 @@ function updatePreview() {
   box.style.borderRadius = state.theme.corner_radius + "px";
   box.style.fontFamily = state.theme.font_family;
   box.style.fontSize = state.theme.font_size + "px";
+
+  const preHeader = box.querySelector(".popup-header");
+  if (preHeader) {
+    preHeader.style.display = state.theme.show_preedit_in_popup ? "flex" : "none";
+  }
+  box.style.padding = state.theme.show_preedit_in_popup ? "9px 12px" : "6px 12px";
 
   const pre = document.getElementById("prevPreedit");
   pre.style.color = p.preedit;
@@ -737,6 +748,7 @@ function collectToToml() {
     "[theme]",
     `preset = "${esc(state.theme.preset)}"`,
     `layout = "${state.theme.layout}"`,
+    `show_preedit_in_popup = ${!!state.theme.show_preedit_in_popup}`,
     `font_family = "${esc(state.theme.font_family)}"`,
     `font_size = ${Number(state.theme.font_size).toFixed(1)}`,
     `corner_radius = ${Number(state.theme.corner_radius).toFixed(1)}`
@@ -818,6 +830,7 @@ document.querySelectorAll(".key-recorder").forEach(inp => {
   };
 });
 document.getElementById("theme_layout").onchange = e => { state.theme.layout = e.target.value; updatePreview(); };
+document.getElementById("theme_show_preedit").onchange = e => { state.theme.show_preedit_in_popup = e.target.checked; updatePreview(); };
 document.getElementById("theme_font_family").oninput = e => { state.theme.font_family = e.target.value; updatePreview(); };
 document.getElementById("theme_font_size").oninput = e => { state.theme.font_size = parseFloat(e.target.value || "16"); updatePreview(); };
 document.getElementById("theme_corner_radius").oninput = e => { state.theme.corner_radius = parseFloat(e.target.value || "10"); updatePreview(); };
