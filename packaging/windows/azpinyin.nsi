@@ -29,7 +29,7 @@ SetFont "Microsoft YaHei UI" 9
 
 !define APP_NAME "azpinyin 中文拼音输入法"
 !define APP_PUBLISHER "azpinyin contributors"
-!define APP_URL "https://github.com/azpinyin/azpinyin"
+!define APP_URL "https://github.com/azraelrabbit/azpinyin"
 !define TSF_CLSID "{A7E3C4B1-9F2D-4C6E-8B51-2D7A4F9E3C01}"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\azpinyin"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
