@@ -147,9 +147,9 @@ if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets
     tiffutil -cathidpicheck \
       "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" \
       "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" \
-      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
   else
-    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
   fi
 fi
 

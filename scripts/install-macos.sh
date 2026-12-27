@@ -92,15 +92,15 @@ cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 "dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin Pinyin";
 EOF
 
-# 生成 macOS 原生 Retina 模板菜单栏图标 (AzPinyinMenuIcon.tiff: 18x18@1x + 36x36@2x，自动适配浅/深色菜单栏)
+# 生成 macOS 原生 Retina 模板菜单栏图标 (AzPinyinMenuIconTemplate.tiff: 18x18@1x + 36x36@2x，自动适配浅/深色菜单栏)
 if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
   if command -v tiffutil >/dev/null 2>&1; then
     tiffutil -cathidpicheck \
       "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" \
       "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" \
-      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
   else
-    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
   fi
 fi
 

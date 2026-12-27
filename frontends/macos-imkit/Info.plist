@@ -42,7 +42,7 @@
     <key>InputMethodServerControllerClass</key>
     <string>AzPinyinController</string>
     <key>tsInputMethodIconFileKey</key>
-    <string>AzPinyinMenuIcon.tiff</string>
+    <string>AzPinyinMenuIconTemplate.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>
@@ -60,15 +60,15 @@
                 <key>TISIntendedLanguage</key>
                 <string>zh-Hans</string>
                 <key>tsInputModeAlternateMenuIconFileKey</key>
-                <string>AzPinyinMenuIcon.tiff</string>
+                <string>AzPinyinMenuIconTemplate.tiff</string>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
                 <true/>
                 <key>tsInputModeMenuIconFileKey</key>
-                <string>AzPinyinMenuIcon.tiff</string>
+                <string>AzPinyinMenuIconTemplate.tiff</string>
                 <key>tsInputModePaletteIconFileKey</key>
-                <string>AzPinyinMenuIcon.tiff</string>
+                <string>AzPinyinMenuIconTemplate.tiff</string>
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>

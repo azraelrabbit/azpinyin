@@ -252,6 +252,13 @@ final class AzPinyinController: IMKInputController {
         Self.panel.hidePanel()
     }
 
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        // Must explicitly include `.flagsChanged`, otherwise IMKit only delivers `.keyDown`
+        // and solo Shift / Ctrl tap language switching never receives modifier events.
+        let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
+        return Int(mask.rawValue)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event, let client = sender as? IMKTextInput else { return false }
         Self.activeController = self
@@ -364,7 +371,7 @@ final class AzPinyinController: IMKInputController {
         m.addItem(.separator())
 
         let langItem = NSMenuItem(
-            title: st.chinese ? "中文模式" : "英文模式（点击切回中文）",
+            title: st.chinese ? "中文模式（单按 Shift 切换）" : "英文模式（单按 Shift 切中文）",
             action: #selector(menuToggleLanguage(_:)),
             keyEquivalent: ""
         )
