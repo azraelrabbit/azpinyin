@@ -109,16 +109,17 @@ cargo run -p azpinyin-dict-builder -- --seed \
 项目提供零 PowerShell 依赖的 **NSIS 64 位中文图形安装包**（支持 UAC 提权、LZMA Solid 压缩、开始菜单置顶 `uiAccess` 原生 CryptoAPI 自签与自动回退、UWP/LPAC 权限、Windows「设置 → 应用」标准卸载项与重启清理锁定 DLL）：
 
 ```powershell
-# 生成精简离线安装包（内置程序 + 209 万词典，.gram 可在设置中心一键下载）
-# 产物：dist\azpinyin-Setup-0.1.0-x64.exe
+# 生成精简离线安装包（内置程序 + 209 万词典，默认按 Cargo.toml + Git 提交数自动递增版本号，如 0.1.0.8）
 powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1
 
-# 如需附带 366 MB 万象 .gram 生成全量离线安装包：
-powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -IncludeGram
+# 递增语义化版本号（自动同步 Cargo.toml 与 macOS Info.plist）并打包：
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Bump patch
 
-# 如需 LTO + strip 全量发布优化编译：
-powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Release
+# 如需附带 366 MB 万象 .gram 生成全量离线安装包，或启用 LTO + strip：
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Release -IncludeGram
 ```
+
+> **GitHub Actions 自动发版递增**：在仓库 Actions 页面运行 **Release Installers**（默认 `bump=patch`），会自动读取最新 `v*` Tag 递增版本号（`v0.1.0 → v0.1.1 → v0.1.2`），并行编译 Windows `.exe` 与 macOS `.pkg`，并自动打 Tag 发布到 GitHub Releases。
 
 双击生成的 `azpinyin-Setup-0.1.0-x64.exe` 按中文向导完成安装，安装后按 **`Win + Space`** 切换到 **azpinyin 中文拼音**；卸载可直接从 **Windows 设置 → 应用 → 已安装的应用** 或开始菜单「卸载 azpinyin」完成（默认询问是否保留个人配置与自学习词库）。
 

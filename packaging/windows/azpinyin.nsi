@@ -14,6 +14,9 @@ SetFont "Microsoft YaHei UI" 9
 !ifndef APP_VERSION
   !define APP_VERSION "0.1.0"
 !endif
+!ifndef VI_VERSION
+  !define VI_VERSION "${APP_VERSION}.0"
+!endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "..\..\target\installer-stage"
 !endif
@@ -42,7 +45,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 
 ; 版本信息（文件属性 → 详细信息）
-VIProductVersion "${APP_VERSION}.0"
+VIProductVersion "${VI_VERSION}"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} 安装程序"

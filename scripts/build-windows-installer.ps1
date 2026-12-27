@@ -14,27 +14,65 @@
 .PARAMETER IncludeGram
     将本地万象 .gram（366 MB）一并打入全量离线安装包（默认精简离线包，仅内置词典，.gram 可在设置中心一键下载）。
 .PARAMETER Version
-    指定安装包版本号（默认自动从 Cargo.toml 读取）。
+    指定安装包版本号（默认按 Cargo.toml 基础版本 + Git 提交数自动递增，如 0.1.0.8）。
+.PARAMETER Bump
+    将 Cargo.toml 与 macOS Info.plist 语义化版本号就地递增（patch / minor / major）后再打包。
 #>
 param(
     [switch]$Release,
     [switch]$SkipBuild,
     [switch]$IncludeGram,
-    [string]$Version = ""
+    [string]$Version = "",
+    [ValidateSet("", "patch", "minor", "major")]
+    [string]$Bump = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
 
-# 1. 自动读取版本号
+# 1. 自动计算或递增版本号
+$cargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
+$cargoToml = Get-Content $cargoTomlPath -Raw
+$baseVersion = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
+
+if ($Bump -and ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)')) {
+    $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+    switch ($Bump) {
+        "major" { $maj++; $min = 0; $pat = 0 }
+        "minor" { $min++; $pat = 0 }
+        "patch" { $pat++ }
+    }
+    $newVer = "$maj.$min.$pat"
+    $updatedToml = [regex]::Replace($cargoToml, '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$newVer`${2}", 1)
+    [System.IO.File]::WriteAllText($cargoTomlPath, $updatedToml, [System.Text.UTF8Encoding]::new($false))
+    foreach ($plistRel in @("frontends\macos-imkit\Info.plist", "frontends\macos-imkit\SettingsInfo.plist")) {
+        $plistFull = Join-Path $RepoRoot $plistRel
+        if (Test-Path $plistFull) {
+            $plistTxt = Get-Content $plistFull -Raw
+            $plistTxt = [regex]::Replace($plistTxt, '(<key>CFBundleShortVersionString</key>\s*<string>)[^<]+(</string>)', "`${1}$newVer`${2}")
+            [System.IO.File]::WriteAllText($plistFull, $plistTxt, [System.Text.UTF8Encoding]::new($false))
+        }
+    }
+    $baseVersion = $newVer
+    if (-not $Version) { $Version = $newVer }
+    Write-Host "已递增语义化版本号 -> $newVer" -ForegroundColor Green
+}
+
 if (-not $Version) {
-    $cargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
-    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-        $Version = $Matches[1]
+    $gitRev = (& git -C $RepoRoot rev-list --count HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $gitRev -match '^\d+$') {
+        $Version = "$baseVersion.$($gitRev.Trim())"
     } else {
-        $Version = "0.1.0"
+        $Version = $baseVersion
     }
 }
+
+# 生成严格 4 段纯数字 VIProductVersion (X.Y.Z.W)，兼容预发布后缀（如 0.2.0-beta.1 -> 0.2.0.0）
+$cleanNumeric = ($Version -split '-')[0]
+$verParts = @($cleanNumeric -split '\.' | Where-Object { $_ -match '^\d+$' })
+while ($verParts.Count -lt 4) { $verParts += "0" }
+$ViVersion = ($verParts[0..3]) -join "."
+Write-Host "打包版本号: $Version (PE VIProductVersion: $ViVersion)" -ForegroundColor Cyan
 
 # 2. 查找 MSVC / Windows SDK / NSIS 工具链
 $msvc = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*' -ErrorAction SilentlyContinue |
@@ -98,6 +136,7 @@ Copy-Item (Join-Path $binDir "azpinyin_tsf.dll") (Join-Path $stageDir "azpinyin_
 
 $nsiDefs = @(
     "/DAPP_VERSION=$Version",
+    "/DVI_VERSION=$ViVersion",
     "/DSTAGE_DIR=$stageDir",
     "/DREPO_ROOT=$RepoRoot"
 )

@@ -6,6 +6,21 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Auto-increment SemVer from latest v* tag"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit version when bump=custom (e.g. 0.2.0-beta.1)"
+        required: false
+        default: ""
+        type: string
       dict_profile:
         description: "Dictionary source profile for azpinyin.azdict"
         required: true
@@ -18,6 +33,11 @@ on:
         description: "Bundle 366 MB Wanxiang .gram inside installers (full offline package)"
         required: false
         default: false
+        type: boolean
+      create_release:
+        description: "Create Git tag v<version> & publish GitHub Release automatically"
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -33,19 +53,56 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       include_gram: ${{ steps.meta.outputs.include_gram }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Resolve version & options
+      - name: Resolve auto-incrementing version & options
         id: meta
         shell: bash
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
+            SHOULD_PUB="true"
           else
-            VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            BUMP="${{ inputs.bump || 'patch' }}"
+            CUSTOM="${{ inputs.custom_version }}"
+            SHOULD_PUB="${{ inputs.create_release }}"
+            if [[ "$BUMP" == "custom" && -n "$CUSTOM" ]]; then
+              VER="${CUSTOM#v}"
+            else
+              LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+              if [[ -n "$LATEST_TAG" ]]; then
+                BASE="${LATEST_TAG#v}"
+                BASE="${BASE%%-*}"
+                IFS='.' read -r MAJ MIN PAT <<< "$BASE"
+                MAJ="${MAJ:-0}"; MIN="${MIN:-1}"; PAT="${PAT:-0}"
+                case "$BUMP" in
+                  major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
+                  minor) MIN=$((MIN + 1)); PAT=0 ;;
+                  *)     PAT=$((PAT + 1)) ;;
+                esac
+                VER="${MAJ}.${MIN}.${PAT}"
+              else
+                # First release with no existing v* tag: use Cargo.toml version (or bump minor/major)
+                BASE="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+                BASE="${BASE:-0.1.0}"
+                IFS='.' read -r MAJ MIN PAT <<< "${BASE%%-*}"
+                MAJ="${MAJ:-0}"; MIN="${MIN:-1}"; PAT="${PAT:-0}"
+                case "$BUMP" in
+                  major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
+                  minor) MIN=$((MIN + 1)); PAT=0 ;;
+                  *)     ;;
+                esac
+                VER="${MAJ}.${MIN}.${PAT}"
+              fi
+            fi
           fi
-          echo "version=${VER:-0.1.0}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: v${VER} (publish=${SHOULD_PUB})"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUB}" >> "$GITHUB_OUTPUT"
           if [[ "${{ inputs.include_gram }}" == "true" ]]; then
             echo "include_gram=true" >> "$GITHUB_OUTPUT"
           else
@@ -218,7 +275,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-dict, build-windows, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build-dict.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -242,9 +299,11 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create GitHub Release & Tag
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.build-dict.outputs.version }}
+          name: azpinyin v${{ needs.build-dict.outputs.version }}
           generate_release_notes: true
           files: |
             release-assets/*

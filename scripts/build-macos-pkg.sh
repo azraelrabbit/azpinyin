@@ -12,8 +12,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ARCH="$(uname -m)"
-VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
-VERSION="${VERSION:-0.1.0}"
+BASE_VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+BASE_VERSION="${BASE_VERSION:-0.1.0}"
+BUILD_NUM="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
+VERSION=""
 
 CARGO_PROFILE_ARGS=()
 TARGET_SUBDIR="debug"
@@ -53,6 +55,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ -z "$VERSION" ]]; then
+  VERSION="${BASE_VERSION}.${BUILD_NUM}"
+fi
+echo "打包版本号: $VERSION (Bundle build: $BUILD_NUM)"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "=== [1/5] 编译 Rust 引擎 ($TARGET_SUBDIR) ==="
@@ -118,6 +125,10 @@ chmod 755 "$SUPPORT_DIR/uninstall.sh"
 
 # 图标生成（Retina 菜单栏模板图标 + HIG .icns）
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP_DIR/Contents/Info.plist" || true
+fi
 if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
   if command -v tiffutil >/dev/null 2>&1; then
     tiffutil -cathidpicheck \
@@ -159,6 +170,10 @@ swiftc \
   -o "$APP_DIR/Contents/MacOS/AzPinyin"
 
 cp -f "$ROOT_DIR/frontends/macos-imkit/SettingsInfo.plist" "$SETTINGS_APP/Contents/Info.plist"
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$SETTINGS_APP/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$SETTINGS_APP/Contents/Info.plist" || true
+fi
 cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
 swiftc \
   -O \
