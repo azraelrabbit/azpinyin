@@ -577,7 +577,7 @@ fn build_word_spans_reusing(
                     text: canonical.clone(),
                     pinyin: String::new(),
                     display_seg: canonical.clone(),
-                    word_id: Some(*word_id),
+                    word_id: if *word_id == u32::MAX { None } else { Some(*word_id) },
                     base_score: *weight + en_adjust,
                     is_english: true,
                 });
@@ -691,12 +691,34 @@ fn emit_matches_for_stack(
 ) {
     let syl_count = stack.len();
     let mut total_penalty = 0.0f32;
+    let mut has_internal_vowel_split = false;
     for e in stack {
         match &e.kind {
-            AtomKind::FullSyllable { penalty, .. } | AtomKind::JianpinInitial { penalty, .. } => {
+            AtomKind::FullSyllable {
+                penalty,
+                internal_vowel_split,
+                ..
+            } => {
+                total_penalty += *penalty;
+                if *internal_vowel_split {
+                    has_internal_vowel_split = true;
+                }
+            }
+            AtomKind::JianpinInitial { penalty, .. } => {
                 total_penalty += *penalty;
             }
             AtomKind::EnglishExact { .. } => return,
+        }
+    }
+    // Penalize unseparated internal vowel splits (e.g. `an` carved out of `yuan`):
+    // - Strong penalty (-2.6) for isolated single-char splits (`与+按+生`) OR mixed jianpin splits (`与+按是`/`与+暗杀`/`预案时`)
+    // - Gentle penalty (-0.5) for genuine full-pinyin multi-syllable words (`预案`, `西安`) so real words
+    //   like `去西安旅游` still win by N-gram context while `yuan's` prefers `原生/元素/原始/院士` over `预案是`.
+    if has_internal_vowel_split {
+        if syl_count == 1 || has_jianpin {
+            total_penalty -= 2.6;
+        } else {
+            total_penalty -= 0.5;
         }
     }
     // Gentle multi-syllable cohesion bonus (strictly negative log-probs already favor real words)
@@ -783,8 +805,11 @@ fn emit_matches_for_stack(
         let (max_matches, extra_pen) = if is_whole_input {
             (96usize, 0.0f32)
         } else if syl_count == 1 {
-            // Keep real multi-char words & full syllables strongly preferred over mid-sentence single-initial splits
-            (3usize, -2.6f32)
+            // Mid-sentence single-initial splits stay strongly penalized (-2.6);
+            // trailing single-initial at input end (e.g. `l` in `hunjl` -> "混进来") uses a gentler
+            // penalty so `混进+来` competes fairly with `混+经历`.
+            let pen = if next_pos == input_len { -0.9f32 } else { -2.6f32 };
+            (6usize, pen)
         } else {
             (6usize, 0.0f32)
         };

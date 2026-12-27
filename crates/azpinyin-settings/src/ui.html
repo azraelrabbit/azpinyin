@@ -190,7 +190,7 @@
     <div class="card">
       <h2>拼音设置</h2>
       <div class="row">
-        <div class="row-info">自动拼音纠错<small>自动纠正快打常见误拼（如 zhognguo → 中国、fagn → 方、duei → 对）</small></div>
+        <div class="row-info">自动拼音纠错<small>自动纠正快打常见误拼、重击与邻键换位（如 zhonngguo → 中国、xainzai → 现在、hsiqing → 事情）</small></div>
         <label class="switch"><input type="checkbox" id="enable_auto_correct" /><span class="slider"></span></label>
       </div>
       <div class="row">
@@ -198,12 +198,20 @@
         <label class="switch"><input type="checkbox" id="enable_jianpin" /><span class="slider"></span></label>
       </div>
       <div class="row">
-        <div class="row-info">中英混输<small>如 yongrustxie → 用 Rust 写、dakaivscode → 打开 VSCode</small></div>
+        <div class="row-info">中英混输与驼峰标识保留<small>如 yongrustxie → 用 Rust 写、baGitHubshang → 把 GitHub 上、yongMyServicexie → 用 MyService 写</small></div>
         <label class="switch"><input type="checkbox" id="enable_mixed_english" /><span class="slider"></span></label>
       </div>
       <div class="row">
         <div class="row-info">中英文之间自动插入空格<small>例如「用 Rust 写一个输入法」</small></div>
         <label class="switch"><input type="checkbox" id="auto_space_cn_en" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">数字后自动保持半角标点<small>中文标点模式下紧跟数字输入 . : , / 自动保持半角（如 3.14、12:30、192.168.1.1）</small></div>
+        <label class="switch"><input type="checkbox" id="auto_halfwidth_punct_after_digit" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">拼音伴随常用表情与符号<small>仅在候选第 4–5 位推荐常用 Emoji/科学符号（如 duigou → ✅、sheshidu → ℃），绝不抢占汉字词</small></div>
+        <label class="switch"><input type="checkbox" id="enable_emoji_suggestions" /><span class="slider"></span></label>
       </div>
     </div>
 
@@ -227,6 +235,17 @@
       <div class="row">
         <div class="row-info">中文输入时使用英文标点<small>可随时用快捷键（默认 Ctrl+.）切换</small></div>
         <label class="switch"><input type="checkbox" id="default_punct_en" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">默认输出繁体中文<small>也可随时按快捷键（默认 Ctrl+Shift+F）或托盘/菜单栏即时切换</small></div>
+        <label class="switch"><input type="checkbox" id="default_traditional" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">繁体转换风格（OpenCC）<small>通用繁体保留大陆用词；台湾正体自动转换地域用词（软件→軟體、内存→記憶體、鼠标→滑鼠）</small></div>
+        <select id="traditional_style">
+          <option value="s2t">通用繁体 (OpenCC s2t)</option>
+          <option value="s2tw">台湾正体 + 惯用词 (OpenCC s2tw)</option>
+        </select>
       </div>
       <div class="row">
         <div class="row-info">每页候选词数量<small>建议 5~7 个</small></div>
@@ -254,8 +273,12 @@
         </div>
       </div>
       <div class="row">
-        <div class="row-info">全/半角切换<small>勾选后启用 Shift + 空格</small></div>
+        <div class="row-info">全/半角切换<small>勾选后启用 Shift + 空格（也可在系统托盘 / 菜单栏快速切换）</small></div>
         <label class="switch"><input type="checkbox" id="toggle_fullwidth_shift_space" /><span class="slider"></span></label>
+      </div>
+      <div class="row">
+        <div class="row-info">简/繁体中文切换<small>点击输入框直接按键可录制，默认 Ctrl+Shift+F（清空表示禁用）</small></div>
+        <input type="text" class="key-recorder" id="key_toggle_traditional" />
       </div>
       <div class="row">
         <div class="row-info">中/英文标点切换<small>点击输入框直接按键可录制，默认 Ctrl+.（清空表示禁用）</small></div>
@@ -309,6 +332,48 @@
 
   <!-- 5. 词库与自学习 -->
   <section id="tab-lexicon">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <h2>语法语言模型（万象 .gram · 零拷贝 mmap）</h2>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select id="gram_mirror_select" style="width:150px;" title="下载加速镜像">
+            <option value="">GitHub 直连</option>
+            <option value="https://gh-proxy.com/">gh-proxy 镜像</option>
+            <option value="https://ghfast.top/">ghfast 镜像</option>
+          </select>
+          <button class="btn btn-ghost" id="gramRefreshBtn">刷新列表</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="row-info">
+          当前使用语言模型
+          <small id="gramActiveHint">正在检测已安装模型…</small>
+        </div>
+        <select id="gram_model_select" style="min-width:240px;"></select>
+      </div>
+
+      <div id="gramProgressBox" style="display:none;background:rgba(122,162,247,0.08);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+          <span id="gramProgressText" style="font-size:12.5px;color:var(--text);">准备下载…</span>
+          <button class="btn btn-danger" id="gramCancelBtn" style="padding:3px 10px;font-size:12px;">取消下载</button>
+        </div>
+        <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:999px;overflow:hidden;">
+          <div id="gramProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width .25s ease;"></div>
+        </div>
+      </div>
+
+      <div id="gramCatalogList" style="display:flex;flex-direction:column;gap:8px;"></div>
+
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);">
+        <input type="text" id="gramCustomUrl" placeholder="自定义 .gram 下载直链（https://.../xxx.gram）" style="flex:1;min-width:220px;" />
+        <button class="btn btn-ghost" id="gramCustomDownloadBtn">从链接下载</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--muted);">
+        模型目录：<code id="gramModelsDir">-</code>（手动放入 `.gram` 后点击「刷新列表」即可选用，Windows 与 macOS 通用）
+      </div>
+    </div>
+
     <div class="card">
       <h2>动态排名与自学习</h2>
       <div class="row">
@@ -557,17 +622,27 @@ function updatePreview() {
   const badge = document.getElementById("prevBadge");
   badge.style.background = p.badge_bg;
   badge.style.color = p.badge_text;
-  badge.textContent = `中 · ${state.default_punctuation === "english" ? "En" : "中标"}`;
+  const langTag = state.default_traditional ? "繁" : "中";
+  badge.textContent = `${langTag} · ${state.default_punctuation === "english" ? "En" : "中标"}`;
 
   const candsEl = document.getElementById("prevCands");
   candsEl.className = "popup-cands" + (state.theme.layout === "vertical" ? " vertical" : "");
-  const samples = [
-    ["1", "用 Rust 写一个输入法", ""],
-    ["2", "用 Rust 写", ""],
-    ["3", "壹仟贰佰元整", "大写金额"],
-    ["4", "打开 VSCode", "EN"],
-    ["5", "用", ""]
-  ].slice(0, state.page_size);
+  const samples = (state.default_traditional
+    ? [
+        ["1", state.traditional_style === "s2tw" ? "用 Rust 寫一個輸入法" : "用 Rust 寫一個輸入法", ""],
+        ["2", state.traditional_style === "s2tw" ? "開源軟體記憶體" : "開源軟件內存", ""],
+        ["3", "壹仟貳佰元整", "大寫金額"],
+        ["4", "打開 VSCode", "EN"],
+        ["5", "用", ""]
+      ]
+    : [
+        ["1", "用 Rust 写一个输入法", ""],
+        ["2", "用 Rust 写", ""],
+        ["3", "壹仟贰佰元整", "大写金额"],
+        ["4", "打开 VSCode", "EN"],
+        ["5", "用", ""]
+      ]
+  ).slice(0, state.page_size);
 
   candsEl.innerHTML = samples.map(([idx, text, cmt], i) => {
     const active = i === 0;
@@ -584,12 +659,16 @@ function hydrateUI() {
   document.getElementById("state_scope").value = state.state_scope;
   document.getElementById("default_language").value = state.default_language;
   document.getElementById("default_punct_en").checked = state.default_punctuation === "english";
+  document.getElementById("default_traditional").checked = !!state.default_traditional;
+  document.getElementById("traditional_style").value = state.traditional_style || "s2t";
   document.getElementById("page_size").value = state.page_size;
 
   document.getElementById("enable_auto_correct").checked = state.enable_auto_correct;
   document.getElementById("enable_jianpin").checked = state.enable_jianpin;
   document.getElementById("enable_mixed_english").checked = state.enable_mixed_english;
   document.getElementById("auto_space_cn_en").checked = state.auto_space_cn_en;
+  document.getElementById("auto_halfwidth_punct_after_digit").checked = state.auto_halfwidth_punct_after_digit !== false;
+  document.getElementById("enable_emoji_suggestions").checked = state.enable_emoji_suggestions !== false;
   document.getElementById("enable_dynamic_rank").checked = state.enable_dynamic_rank;
   document.getElementById("enable_self_learning").checked = state.enable_self_learning;
   document.getElementById("enable_vmode").checked = state.enable_vmode;
@@ -598,6 +677,7 @@ function hydrateUI() {
   document.getElementById("toggle_lang_shift").checked = state.keymap.toggle_lang_shift;
   document.getElementById("toggle_lang_ctrl").checked = state.keymap.toggle_lang_ctrl;
   document.getElementById("toggle_fullwidth_shift_space").checked = state.keymap.toggle_fullwidth_shift_space;
+  document.getElementById("key_toggle_traditional").value = state.keymap.toggle_traditional || "";
   document.getElementById("key_toggle_punctuation").value = state.keymap.toggle_punctuation;
   document.getElementById("page_comma_period").checked = state.keymap.page_comma_period;
   document.getElementById("page_minus_equal").checked = state.keymap.page_minus_equal;
@@ -622,6 +702,8 @@ function collectToToml() {
     `state_scope = "${state.state_scope}"`,
     `default_language = "${state.default_language}"`,
     `default_punctuation = "${state.default_punctuation}"`,
+    `default_traditional = ${!!state.default_traditional}`,
+    `traditional_style = "${esc(state.traditional_style || "s2t")}"`,
     `page_size = ${state.page_size}`,
     "",
     "[pinyin]",
@@ -629,15 +711,19 @@ function collectToToml() {
     `enable_mixed_english = ${state.enable_mixed_english}`,
     `enable_auto_correct = ${state.enable_auto_correct}`,
     `auto_space_cn_en = ${state.auto_space_cn_en}`,
+    `enable_emoji_suggestions = ${state.enable_emoji_suggestions !== false}`,
+    `auto_halfwidth_punct_after_digit = ${state.auto_halfwidth_punct_after_digit !== false}`,
     `enable_dynamic_rank = ${state.enable_dynamic_rank}`,
     `enable_self_learning = ${state.enable_self_learning}`,
     `enable_vmode = ${state.enable_vmode}`,
+    `gram_model = "${esc(state.gram_model || "auto")}"`,
     "",
     "[fuzzy]",
     ...FUZZY_KEYS.map(([k]) => `${k} = ${!!state.fuzzy[k]}`),
     "",
     "[keymap]",
     `toggle_punctuation = "${esc(state.keymap.toggle_punctuation)}"`,
+    `toggle_traditional = "${esc(state.keymap.toggle_traditional || "")}"`,
     `toggle_lang_ctrl_space = ${state.keymap.toggle_lang_ctrl_space}`,
     `toggle_lang_shift = ${state.keymap.toggle_lang_shift}`,
     `toggle_lang_ctrl = ${state.keymap.toggle_lang_ctrl}`,
@@ -668,11 +754,15 @@ function collectToToml() {
 }
 
 // Event bindings
-["state_scope", "default_language"].forEach(id => {
+["state_scope", "default_language", "traditional_style"].forEach(id => {
   document.getElementById(id).onchange = e => { state[id] = e.target.value; updatePreview(); };
 });
 document.getElementById("default_punct_en").onchange = e => {
   state.default_punctuation = e.target.checked ? "english" : "chinese";
+  updatePreview();
+};
+document.getElementById("default_traditional").onchange = e => {
+  state.default_traditional = e.target.checked;
   updatePreview();
 };
 document.getElementById("page_size").oninput = e => {
@@ -681,7 +771,8 @@ document.getElementById("page_size").oninput = e => {
 };
 [
   "enable_auto_correct", "enable_jianpin", "enable_mixed_english",
-  "auto_space_cn_en", "enable_dynamic_rank", "enable_self_learning", "enable_vmode"
+  "auto_space_cn_en", "auto_halfwidth_punct_after_digit", "enable_emoji_suggestions",
+  "enable_dynamic_rank", "enable_self_learning", "enable_vmode"
 ].forEach(id => {
   document.getElementById(id).onchange = e => { state[id] = e.target.checked; };
 });
@@ -821,6 +912,230 @@ document.getElementById("clearHistoryBtn").onclick = () => {
   }
 };
 
+let gramData = null;
+let gramPollTimer = null;
+
+function formatMb(bytes) {
+  if (!bytes || bytes <= 0) return "0 MB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function withMirror(url) {
+  const prefix = (document.getElementById("gram_mirror_select").value || "").trim();
+  if (!prefix) return url;
+  if (url.startsWith("https://github.com/")) {
+    return prefix + url;
+  }
+  return url;
+}
+
+function startGramPolling() {
+  if (gramPollTimer) return;
+  gramPollTimer = setInterval(() => postNative("GRAM_STATUS"), 400);
+}
+
+function stopGramPolling() {
+  if (gramPollTimer) {
+    clearInterval(gramPollTimer);
+    gramPollTimer = null;
+  }
+}
+
+function updateGramProgressUI(dl) {
+  const box = document.getElementById("gramProgressBox");
+  const txt = document.getElementById("gramProgressText");
+  const bar = document.getElementById("gramProgressBar");
+  if (!dl || !dl.active) {
+    box.style.display = "none";
+    bar.style.width = "0%";
+    return;
+  }
+  box.style.display = "block";
+  txt.textContent = dl.message || `正在下载 ${dl.filename}…`;
+  const pct = dl.approx_bytes > 0
+    ? Math.min(99, Math.max(3, Math.round((dl.downloaded_bytes / dl.approx_bytes) * 100)))
+    : 35;
+  bar.style.width = pct + "%";
+}
+
+function renderGramPanel() {
+  if (!gramData) return;
+  if (state) state.gram_model = gramData.selected || "auto";
+
+  document.getElementById("gramModelsDir").textContent = gramData.models_dir || "-";
+  const activeName = gramData.active_resolved || "";
+  document.getElementById("gramActiveHint").textContent = activeName
+    ? `当前生效：${activeName}（零拷贝 mmap，切换立即热生效）`
+    : (gramData.selected === "none" ? "已关闭语法语言模型（仅使用词库与自学习）" : "未检测到已安装的 .gram 文件，可在下方一键下载");
+
+  const sel = document.getElementById("gram_model_select");
+  sel.innerHTML = "";
+  const optAuto = document.createElement("option");
+  optAuto.value = "auto";
+  optAuto.textContent = "自动选择（优先万象 LTS 简体）";
+  sel.appendChild(optAuto);
+
+  (gramData.local_files || []).forEach(f => {
+    const opt = document.createElement("option");
+    opt.value = f.filename;
+    opt.textContent = `${f.filename} (${formatMb(f.size_bytes)})`;
+    sel.appendChild(opt);
+  });
+
+  const optNone = document.createElement("option");
+  optNone.value = "none";
+  optNone.textContent = "不使用 .gram 语言模型";
+  sel.appendChild(optNone);
+
+  const curVal = gramData.selected || "auto";
+  if (![...sel.options].some(o => o.value === curVal)) {
+    const extra = document.createElement("option");
+    extra.value = curVal;
+    extra.textContent = `${curVal}（自定义路径）`;
+    sel.appendChild(extra);
+  }
+  sel.value = curVal;
+
+  const dl = gramData.download || {};
+  const busy = !!dl.active;
+  updateGramProgressUI(dl);
+  if (busy) startGramPolling();
+  else stopGramPolling();
+
+  const listEl = document.getElementById("gramCatalogList");
+  listEl.innerHTML = "";
+
+  const catalogFiles = new Set();
+  (gramData.catalog || []).forEach(item => {
+    catalogFiles.add(item.filename);
+    const isActive = activeName === item.filename;
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;border:1px solid " +
+      (isActive ? "var(--accent)" : "var(--border)") + ";background:" +
+      (isActive ? "rgba(122,162,247,0.08)" : "rgba(255,255,255,0.02)") + ";flex-wrap:wrap;";
+
+    const badge = isActive
+      ? `<span style="font-size:11px;padding:2px 7px;border-radius:4px;background:var(--accent);color:#0f1420;font-weight:700;">当前生效</span>`
+      : (item.installed
+        ? `<span style="font-size:11px;padding:2px 7px;border-radius:4px;background:rgba(115,218,202,0.16);color:var(--ok);">已安装 · ${formatMb(item.size_bytes)}</span>`
+        : `<span style="font-size:11px;padding:2px 7px;border-radius:4px;background:rgba(255,255,255,0.06);color:var(--muted);">未安装 · 约 ${formatMb(item.approx_bytes)}</span>`);
+
+    const info = document.createElement("div");
+    info.style.cssText = "flex:1;min-width:240px;";
+    info.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:13.5px;">${escapeHtml(item.name)}</strong>${badge}</div>` +
+      `<div style="font-size:12px;color:var(--muted);margin-top:3px;">${escapeHtml(item.desc)}</div>`;
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;align-items:center;flex-wrap:wrap;";
+
+    if (item.installed && !isActive) {
+      const useBtn = document.createElement("button");
+      useBtn.className = "btn btn-primary";
+      useBtn.style.cssText = "padding:5px 12px;font-size:12px;";
+      useBtn.textContent = "设为当前";
+      useBtn.disabled = busy;
+      useBtn.onclick = () => {
+        postNative("SELECT_GRAM:" + item.filename);
+        showToast("已切换语言模型：" + item.filename, true);
+      };
+      actions.appendChild(useBtn);
+    }
+
+    const dlBtn = document.createElement("button");
+    dlBtn.className = item.installed ? "btn btn-ghost" : "btn btn-primary";
+    dlBtn.style.cssText = "padding:5px 12px;font-size:12px;";
+    dlBtn.textContent = item.installed ? "更新下载" : "下载并启用";
+    dlBtn.disabled = busy;
+    dlBtn.onclick = () => {
+      const finalUrl = withMirror(item.url);
+      postNative(`DOWNLOAD_GRAM:${item.filename}\t${finalUrl}\t${item.approx_bytes}`);
+      startGramPolling();
+    };
+    actions.appendChild(dlBtn);
+
+    if (item.installed && item.removable) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger";
+      delBtn.style.cssText = "padding:5px 10px;font-size:12px;";
+      delBtn.textContent = "删除";
+      delBtn.disabled = busy;
+      delBtn.onclick = () => {
+        if (confirm(`确定删除本地模型 ${item.filename} 吗？`)) {
+          postNative("DELETE_GRAM:" + item.filename);
+        }
+      };
+      actions.appendChild(delBtn);
+    }
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
+
+  // Render any extra user-added local `.gram` files not in built-in catalog
+  (gramData.local_files || []).forEach(f => {
+    if (catalogFiles.has(f.filename)) return;
+    const isActive = activeName === f.filename;
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 12px;border-radius:8px;border:1px solid " +
+      (isActive ? "var(--accent)" : "var(--border)") + ";background:rgba(255,255,255,0.02);flex-wrap:wrap;";
+    row.innerHTML = `<div><strong style="font-size:13px;">${escapeHtml(f.filename)}</strong> <span style="font-size:11.5px;color:var(--muted);">本地自定义模型 · ${formatMb(f.size_bytes)}</span></div>`;
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;";
+    if (!isActive) {
+      const useBtn = document.createElement("button");
+      useBtn.className = "btn btn-primary";
+      useBtn.style.cssText = "padding:4px 10px;font-size:12px;";
+      useBtn.textContent = "设为当前";
+      useBtn.onclick = () => postNative("SELECT_GRAM:" + f.filename);
+      actions.appendChild(useBtn);
+    }
+    if (f.removable) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "btn btn-danger";
+      delBtn.style.cssText = "padding:4px 10px;font-size:12px;";
+      delBtn.textContent = "删除";
+      delBtn.onclick = () => {
+        if (confirm(`确定删除本地模型 ${f.filename} 吗？`)) {
+          postNative("DELETE_GRAM:" + f.filename);
+        }
+      };
+      actions.appendChild(delBtn);
+    }
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
+}
+
+document.getElementById("gram_model_select").onchange = e => {
+  const val = e.target.value;
+  if (state) state.gram_model = val;
+  postNative("SELECT_GRAM:" + val);
+  showToast(val === "none" ? "已关闭语法语言模型" : "已热切换语言模型设置", true);
+};
+document.getElementById("gramRefreshBtn").onclick = () => postNative("LIST_GRAMS");
+document.getElementById("gramCancelBtn").onclick = () => postNative("CANCEL_GRAM_DOWNLOAD");
+document.getElementById("gramCustomDownloadBtn").onclick = () => {
+  const rawUrl = (document.getElementById("gramCustomUrl").value || "").trim();
+  if (!rawUrl) {
+    showToast("请先输入 .gram 模型直链地址", false);
+    return;
+  }
+  const cleanPath = rawUrl.split("?")[0].split("#")[0];
+  const seg = cleanPath.substring(cleanPath.lastIndexOf("/") + 1);
+  const fname = seg && seg.endsWith(".gram") ? seg : "custom.gram";
+  postNative(`DOWNLOAD_GRAM:${fname}\t${withMirror(rawUrl)}\t0`);
+  startGramPolling();
+};
+
 document.getElementById("saveBtn").onclick = () => postNative("SAVE:" + collectToToml());
 document.getElementById("resetBtn").onclick = () => postNative("RESET");
 
@@ -830,17 +1145,35 @@ window.__azpinyinReceive = function(data) {
     state = JSON.parse(raw.slice(7));
     hydrateUI();
     postNative("LIST_USER_DICT");
+    postNative("LIST_GRAMS");
   } else if (raw.startsWith("USERDICT:")) {
     userDictData = JSON.parse(raw.slice(9));
     renderUserDictTable();
+  } else if (raw.startsWith("GRAMS:")) {
+    gramData = JSON.parse(raw.slice(6));
+    renderGramPanel();
+  } else if (raw.startsWith("GRAMSTATUS:")) {
+    const dl = JSON.parse(raw.slice(11));
+    updateGramProgressUI(dl);
+    if (!dl.active && dl.finished) {
+      stopGramPolling();
+      if (dl.error) {
+        showToast(dl.error, false);
+      } else if (dl.message) {
+        showToast(dl.message, true);
+      }
+      postNative("LIST_GRAMS");
+    }
   } else if (raw.startsWith("SAVED:")) {
     const notified = raw[6] === "1";
     state = JSON.parse(raw.slice(8));
     hydrateUI();
+    postNative("LIST_GRAMS");
     showToast(notified ? "配置已保存，并已热应用到后台引擎！" : "配置已保存到 config.toml");
   } else if (raw.startsWith("RESET:")) {
     state = JSON.parse(raw.slice(8));
     hydrateUI();
+    postNative("LIST_GRAMS");
     showToast("已还原默认设置");
   } else if (raw.startsWith("INFO:")) {
     showToast(raw.slice(5), true);

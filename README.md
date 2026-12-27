@@ -1,58 +1,194 @@
 # azpinyin
 
-一款用 Rust 从零设计的跨平台中文拼音输入法引擎与框架（面向 Windows / macOS，预留 Linux 适配），主打**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级中英文/标点状态记忆、全自定义快捷键**。
+一款用 Rust 从零构建的轻量、离线、跨平台中文拼音输入法（Windows 已可主力使用，macOS 提供完整原生 IMKit + WKWebView 前端），专注**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级状态记忆、自定义快捷键与极低资源占用**。
 
-## 为什么做 azpinyin
+---
 
-- **根治切窗口乱切回中文**：独立状态管理器按窗口（`PerWindow`）/ 应用（`PerApp`）记忆中英文与标点状态，支持终端/IDE 默认英文规则。
-- **中文模式默认英文标点 + 稳定快捷键**：`Ctrl+.` 切换中英标点、单按 `Shift` 切换中英文（与 `Shift+字母` 严格隔离）、支持自定义快捷键绑定。
-- **更聪明的整句与中英混输**：基于统一音节格（DAG）+ Bigram N-gram Beam Search 解码，原生支持全拼、纯简拼、全简混拼、模糊音、中英混输及自动中英空格。
-- **低磁盘占用**：单一根目录 Cargo Workspace，`[profile.dev]` 关闭增量冗余并精简调试信息，Phase 1 核心 crate 为纯 Rust 标准库（0 外部依赖）。
+## 核心特性与实测指标
 
-## Workspace 结构
+- **极致轻量（零拷贝 `mmap`）**
+  - 采用自研扁平只读格式 `azdict v3` + 原生纯 Rust `Rime::Grammar/1.0`（`.gram`）零拷贝内存映射（Windows `CreateFileMappingW + MapViewOfFile` / macOS & Linux `mmap`，**零额外第三方依赖**）。
+  - 挂载 **195.2 万万象词库** + **366.2 MB 万象 LTS `.gram`（9,600 万 DA 节点）** 实测：
+    - 加载耗时：词典 **0.23 ms** + 语言模型 **0.15 ms**（亚毫秒冷启动）
+    - 引擎私有内存：**1.64 MB**（打字后 **3.72 MB**，整进程 `azpinyin-daemon` 约 **6–9 MB**）
+    - 40 句实战评测：**Top-1 40/40 (100.0%)**，平均单键延迟 **~3–4 ms**
+- **根治切窗口乱切中英文 & 开发者输入细节**
+  - 独立状态管理器支持按窗口（`PerWindow`）/ 按应用（`PerApp`）/ 全局记忆中英文与标点状态，内置常见终端与 IDE 默认英文规则（可在设置中心自由增删）。
+  - **数字后自动半角标点**：即使开启中文标点模式，紧跟数字输入 `.` `:` `,` `/` 仍自动保持半角（`3.14`、`12:30`、`192.168.1.1`、`1/2`）。
+  - **`im-select` 双向兼容**：Windows TSF 实时双向同步 `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`，无缝兼容 Vim / Neovim / VSCodeVim 自动切换中英文而不破坏窗口级状态记忆。
+  - **密码框自动停学保护**：Windows TSF（`GUID_COMPARTMENT_EMPTYCONTEXT` / `EM_GETPASSWORDCHAR`）与 macOS（`IsSecureEventInputEnabled()`）自动识别安全输入框，静默停用自学习与 Emoji 旁路，确保敏感内容零落盘；个人词库落盘强制 `fsync` 原子替换防掉电损坏。
+  - 中文模式默认英文标点，`Ctrl + .` 切换中英标点，`Ctrl + Shift + F` 切换简/繁体中文，`Ctrl + Space` / 单按 `Shift` / 单按 `Ctrl` 切换中英文，可选 `Shift + Space` 切换全/半角；切换时在光标旁轻闪 850 ms 模式提示气泡（Mode Toast）。
+- **内置零依赖 OpenCC 简繁转换 & 全角字符转换**：
+  - 内置官方 Apache-2.0 OpenCC 字词表（3,881 单字 + 10,506 消歧词组 + 830 台湾惯用词 + 38 台湾异体字，懒加载 0 字节简体态内存开销），支持 **通用繁体（`s2t`）** 与 **台湾正体 + 惯用词（`s2tw`：软件→軟體、内存→記憶體、鼠标→滑鼠）**，简繁自学习词库自动互通。
+  - 完整支持全角字符转换（中英文与空格/数字/标点均可一键切换全角），并在 Windows 托盘与 macOS 菜单栏提供实时勾选状态与快捷开关。
+- **高准确度整句与真实上文消歧**
+  - 统一音节格（DAG）+ 增量前缀缓存 `DecodeCache` + `.gram` Beam Search 解码；支持全拼、单声母、多字简拼、全简混拼（带鼻音尾与韵母内部拆分保护，杜绝 `yuansheng`→「与啊女生」、`hunjl`→「湖南就了」等异常切分）、11 项模糊音（含川渝 / 两湖 / 江浙沪 / 广东 / 闽台一键预设）、快打拼写纠错（重击塌缩 `zhonngguo`、元音/韵母换位 `xainzai`/`yaun`、声母换位 `hsiqing`）、中英混输与驼峰标识符保留（`baGitHubshang`、`yongMyServicexie`）自动空格、`-`/`=` 或 `[`/`]` 以词定字、`,`/`. ` 翻页（支持 100+ 候选深度翻页）。
+  - **零干扰彩色 Emoji 与科学符号伴随推荐**：Direct2D 启用 `ENABLE_COLOR_FONT` 彩色渲染，仅在候选第 4–5 位提供常用 Emoji 与单位/数学符号（如 `duigou`→✅、`xiaoku`→😂、`sheshidu`→℃），绝不抢占 Top-3 汉字词。
+  - **光标前真实上文（`CTX`）**：Windows TSF 与 macOS IMKit 起打时均会读取光标前最多 12 个真实字符送入 `.gram` 消歧，点击旧句子中间改字同样精准。
+  - **自学习与防误触**：本地 UTF-8 TSV 记录个人高频词与上下文搭配，刚选错上屏立即按 `Backspace` 自动撤销该次学习；支持删除/屏蔽误造词。
+- **V 模式 & 实用快捷输入**
+  - `v` 开头支持中文数字/大写金融金额（`v2223442`）、安全算式（`v(12+34)*5`）、日期时间（`vrq`/`vsj`/`vxq`/`v2026n12y26r`）、符号/希腊字母/箭头/单位与自定义 V 短语；数字/算式/日期态自动切换为 **`a / b / c ...` 字母直选**（同微软拼音，与日期 `n/y/r` 零冲突）。
+  - 支持免 `v` 快捷输入 `rq` / `sj` / `xq` 附带当天日期、当前时间与星期。
+- **零 TCP 端口原生跨平台架构**
+  - 100% OS 原生 IPC（Windows Named Pipe `\\.\pipe\azpinyin-ipc` / macOS & Linux Unix Domain Socket `/tmp/azpinyin-<user>.sock`，权限 `0600`），**无 HTTP 服务器、无监听端口**。
+  - **原生悬浮候选框与系统栏贴合**：
+    - **Windows 11**：Direct2D / DirectWrite 候选窗（跨屏多 DPI 精确适配、Win11 DWM 圆角）+ TSF 原生任务栏双格 **`[中] [拼]`**（`GUID_LBI_INPUTMODE` 自动跟随浅/深色任务栏显示 `中`/`繁`/`英`，左键切中/英、右键干净选项菜单、无桌面浮条与推广项）。
+    - **macOS**：AppKit + `NSVisualEffectView` 磨砂玻璃 `NSPanel` 候选窗（全屏/Spotlight 置顶、进程内免辅助功能权限鼠标点选）+ 原生系统菜单栏 Retina 模板图标 `拼`（自动适配浅/深色菜单栏，零冗余刘海占位图标）+ SF Symbols 快捷菜单与 HIG 圆角 `.icns` 应用图标。
+    - 双端共用 4 套预设主题（`Fluent Dark` / `Fluent Light` / `Tokyo Night` / `Catppuccin Latte`）、自定义配色与横/竖排布局。
+  - **原生零端口设置中心**：Windows 使用系统内置 **WebView2**，macOS 使用独立原生 **WKWebView**（`AzPinyinSettings.app`，经 `--bridge` stdio 通信），**100% 复用同一份 `ui.html`**，关窗即退出零常驻内存；内置**万象 `.gram` 语言模型在线下载（支持镜像加速、进度条与自定义直链）与热切换**。
+- **严格控制磁盘空间**
+  - 单一根目录 Cargo Workspace，统一 `windows` 依赖特性集，`[profile.dev]` 采用 `opt-level = 2`、`incremental = false`、`debug = "line-tables-only"`，避免重复编译产物膨胀。
 
-- `crates/azpinyin-lm`：紧凑二进制词典（`.azdict`）、首字母简拼索引、Bigram 语言模型、人类可读且易同步的用户动态词库（TSV + 删词墓碑）、Rime `.dict.yaml` 与 KenLM `.arpa` 导入器。
-- `crates/azpinyin-core`：
-  - `pinyin.rs`：全量普通话音节表、`v`/`ü` 兼容、可逐项开关的模糊音展开
-  - `lattice.rs`：全拼 + 简拼（含音系剪枝）+ 英文词统一音节格
-  - `decoder.rs`：N-gram Beam Search 整句解码、渐进式局部选词、中英混输自动空格
-  - `vmode.rs`：数字中文大小写/金融金额、日期时间（`vrq`/`vsj`/`vxq`/`v2026n12y26r`）、安全算式求值（`v(12+34)*5`）、符号/希腊字母/箭头/单位与自定义短语
-  - `state.rs`：窗口/应用级中英文与标点状态记忆 + 成对中文引号追踪
-  - `keymap.rs`：自定义快捷键解析与单按 `Shift` 状态机
-  - `engine.rs`：前端无关的统一 `Engine` 接口（供 CLI / Daemon / Windows TSF / macOS IMKit 复用）
-- `crates/azpinyin-config`：统一 `config.toml` 配置读写（零外部依赖）、4 套内置主题（`Fluent Dark` / `Fluent Light` / `Tokyo Night` / `Catppuccin Latte`）与引擎热应用。
-- `crates/azpinyin-proto`：零外部依赖操作系统原生 IPC 协议（Windows Named Pipe `\\.\pipe\azpinyin-ipc` / macOS & Linux Unix Domain Socket `/tmp/azpinyin-<user>.sock`，零 TCP 端口）。
-- `crates/azpinyin-settings`：按需启动的系统内置 WebView2 原生窗口设置中心（`NavigateToString` + `postMessage` 双向桥接，**零 HTTP、零 TCP 端口**，顶部自带所见即所得候选框主题实时预览，保存后经 Named Pipe 通知后台热重载）。
-- `crates/azpinyin-ui-win`：Windows 原生 `Direct2D / DirectWrite` 硬件加速非抢焦点悬浮候选窗（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`、Per-Monitor DPI v2、Win11 DWM 原生圆角、智能防屏幕遮挡与不抢焦点鼠标点选/翻页）。
-- `crates/azpinyin-daemon`：常驻后台服务（持有 91 万词库 + `.gram` 模型 + 用户词库 + 窗口级状态记忆 + Direct2D 悬浮候选窗 + 系统托盘菜单 + UWP 兼容 Named Pipe / Unix Domain Socket）。
-- `frontends/windows-tsf`：极薄 Rust Windows TSF COM DLL（`azpinyin_tsf.dll`，~232 KB，只转发按键/焦点/光标与组合文本，零词库零渲染，永不拖垮宿主程序），附带 `scripts/register-tsf.ps1` 与 `scripts/unregister-tsf.ps1`。
-- `frontends/macos-imkit`：极薄 macOS 原生 Swift `IMKInputController` + 原生 AppKit/CoreGraphics 非激活悬浮 `NSPanel` 候选窗（支持全主题/横竖排/鼠标点选/翻页箭头/Mode Toast/光标前上下文/菜单栏快捷菜单）+ 原生 `WKWebView` 设置中心（复用同一份 `ui.html`），附带 `scripts/install-macos.sh` 与 `scripts/uninstall-macos.sh`。
-- `crates/azpinyin-dict-builder`：将 Rime 雾凇拼音（`rime-ice` `.dict.yaml`）、英文词表和 Bigram TSV / `.arpa` 编译为紧凑 `.azdict` 文件。
-- `crates/azpinyin-cli`：交互式打字测试台与准确率/延迟基准评测工具。
+---
 
-## 快速运行
+## 默认快捷键与常用操作速查
 
-```powershell
-# 运行全量单元测试
-cargo test --workspace
+| 功能 | 默认按键 | 说明 |
+| :--- | :--- | :--- |
+| 切换中 / 英文 | `Ctrl + Space`（Windows）<br>单按 `Shift`（macOS 默认开启） | 可在设置中心自由启用/组合 `Ctrl + Space`、单按 `Shift`、单按 `Ctrl` |
+| 切换中 / 英标点 | `Ctrl + .` | 中文模式下默认英文标点，随时一键切换并弹出 Mode Toast |
+| 切换简 / 繁体中文 | `Ctrl + Shift + F` | 支持 OpenCC 通用繁体（`s2t`）与台湾正体惯用词（`s2tw`），角标 `中` ↔ `繁` |
+| 切换全 / 半角字符 | `Shift + Space`（设置中心开启）或托盘/菜单栏 | 中英文态均支持 ASCII 与空格转全角字符，角标附带 `全` 提示 |
+| 上屏候选词 | `Space` / `1`–`9` / 鼠标点击 | 空格上屏高亮项；数字/算式/日期 V 模式自动切换 `a`–`i` 直选 |
+| 原文上屏 / 清空 | `Enter` 或 `Shift + Enter` / `Esc` | 回车原样输出当前拼音或英文；`Esc` 取消组合 |
+| 移动高亮 / 翻页 | `←` `→` `↑` `↓` / `,` `.` / `PgUp` `PgDn` | 支持候选窗右上角 `‹` `›` 鼠标点击翻页；可选 `-` `=` 或 `[` `]` 翻页 |
+| 以词定字 | `-`（首字） / `=`（尾字） | 可在设置中心改为 `[` / `]` 或关闭 |
+| 删除 / 屏蔽候选词 | `Ctrl + Delete`（Windows）<br>`Ctrl + Backspace` 或 `Ctrl + Fn + Delete`（macOS） | 从自学习或候选列表中屏蔽误造词，可在设置中心随时恢复 |
+| 撤销误学 | 选错上屏后立刻按 `Backspace` | 自动回退刚写入 `user_dict.tsv` 的词频与上下文搭配加成 |
+| V 模式 / 日期时间 | `v1234`、`v(12+34)*5`、`vrq`、`vsj`、`rq`/`sj`/`xq` | 支持自定义短语（拼音模式直出）与自定义 V 模式片段 |
 
-# 运行准确率与延迟基准评测
-cargo run -p azpinyin-cli -- --bench
+---
 
-# 运行 40 条真实大词库 + N-gram 实战评测
-cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/zh-hans-t-essay-bgw.gram --real-bench
+## 架构与目录结构
 
-# 启动交互测试台（支持 /fuzzy on|off, /space on|off, /punct, /lang, /focus <app> <id>）
-cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/zh-hans-t-essay-bgw.gram
+| 路径 | 职责 |
+| :--- | :--- |
+| `crates/azpinyin-lm` | 零依赖只读 `mmap` 封装、`azdict v3` 扁平词典、原生 `.gram` Double-Array Trie 读取器、UTF-8 TSV 用户词库（含退格撤销与删词墓碑）、Rime/万象（含声调与辅码清洗）/搜狗 `.scel` / KenLM `.arpa` 导入器 |
+| `crates/azpinyin-core` | 音节表与模糊音 (`pinyin.rs`)、统一音节格 (`lattice.rs`)、带增量前缀缓存的 Beam Search 解码器 (`decoder.rs`)、V 模式 (`vmode.rs`)、状态记忆 (`state.rs`)、快捷键状态机 (`keymap.rs`)、可插拔 `Reranker` 接口 (`reranker.rs`) 与统一 `Engine` (`engine.rs`) |
+| `crates/azpinyin-config` | 零依赖 `config.toml` 配置读写、4 套内置主题与引擎热重载 |
+| `crates/azpinyin-proto` | 零依赖单行 IPC 协议（Windows Named Pipe / Unix Domain Socket，含 `FOCUS`/`BLUR`/`CTX`/`TESTKEY`/`KEY`/`GETPOPUP`/`GETTHEME`/`SETTHEME`/`TOGGLE_LANG`/`TOGGLE_PUNCT`/`RELOAD`） |
+| `crates/azpinyin-ui-win` | Windows 原生 Direct2D / DirectWrite 非抢焦点悬浮候选框（跨屏多 DPI 自适应、防屏幕裁切、鼠标点选与翻页） |
+| `crates/azpinyin-settings` | 零端口设置中心（Windows WebView2 宿主 + 跨平台 `--bridge` stdio 桥接模式 + 6 大分页 `ui.html`，含实时候选框预览、万象 `.gram` 在线下载/校验/热切换、自学习/屏蔽词表格管理与方言模糊音预设） |
+| `crates/azpinyin-daemon` | 单实例后台引擎（Windows `CreateMutexW` + Direct2D UI + 托盘 + `WH_KEYBOARD_LL` + UWP/LPAC Named Pipe；Unix/macOS `flock` 单实例锁 + `0600` Socket + `catch_unwind` + `SIGTERM`/`SIGINT` 优雅落盘） |
+| `crates/azpinyin-dict-builder` | 词库编译工具，支持合并 `--seed`、`--rime`（万象/雾凇）、`--scel`（搜狗细胞词库）、`--en`、`--bigram` 输出 `azdict v3` |
+| `crates/azpinyin-cli` | 命令行交互式打字测试台与 40 句实战准确率/延迟评测工具 |
+| `frontends/windows-tsf` | 极薄 Rust Windows TSF COM DLL（`azpinyin_tsf.dll`，~270 KB，支持 `TF_ES_ASYNCDONTCARE` 兼容 Windows 终端/UWP/WinUI3、读取光标前上下文、监听 `OPENCLOSE`/`INPUTMODE_CONVERSION` Compartment） |
+| `frontends/macos-imkit` | macOS 原生 Swift `IMKInputController` + 非激活 `NSPanel` 候选窗（全主题/横竖排/鼠标点选/翻页/Mode Toast/光标前上下文/菜单栏菜单）+ 独立 `WKWebView` 设置中心 `AzPinyinSettings.app` |
+| `scripts/` | Windows / macOS 一键安装、卸载与开发期 TSF 注册脚本 |
 
-# 编译外部 Rime 雾凇拼音词库为紧凑 .azdict
-cargo run -p azpinyin-dict-builder -- --seed --rime data/raw/rime-ice/cn_dicts/8105.dict.yaml --rime data/raw/rime-ice/cn_dicts/base.dict.yaml --rime data/raw/rime-ice/cn_dicts/ext.dict.yaml --en data/raw/rime-ice/en_dicts/en.dict.yaml --en data/raw/rime-ice/en_dicts/en_ext.dict.yaml --out data/azpinyin.azdict
+---
+
+## 词库与语言模型准备
+
+仓库已通过 `.gitignore` 排除 `/data/`（大体积词库与模型文件不入 Git）。若未准备外部词库，`azpinyin-daemon` 会自动回退到内置精简词库保证可运行；**推荐搭配万象词库 + 万象增强 `.gram` 模型**获得最佳整句体验：
+
+1. **语法语言模型（`.gram`）**：打开 **azpinyin 设置中心 → 词库与自学习 → 语法语言模型**，即可直接一键下载并启用万象 LTS 简体 / 繁体或 Rime 轻量 `.gram`（支持 GitHub 镜像加速、实时进度条、二进制校验与 `< 1 ms` 后台热切换，Windows 与 macOS 均无需管理员权限）；也可手动放置到 `data/raw/wanxiang-lts-zh-hans.gram` 或用户 `models/` 目录。
+2. 使用 `azpinyin-dict-builder` 将万象（或雾凇 `rime-ice`）词典编译为紧凑零拷贝的 `data/azpinyin.azdict`：
+
+```bash
+# 示例：编译万象词库 + 英文词库（可附加多个 --scel 导入搜狗细胞词库）
+cargo run -p azpinyin-dict-builder -- --seed \
+  --rime data/raw/wanxiang/dicts/dicts/zi.dict.yaml \
+  --rime data/raw/wanxiang/dicts/dicts/jichu.dict.yaml \
+  --rime data/raw/wanxiang/dicts/dicts/duoyin.dict.yaml \
+  --rime data/raw/wanxiang/dicts/dicts/diming.dict.yaml \
+  --en data/raw/wanxiang/dicts/dicts/en.dict.yaml \
+  --out data/azpinyin.azdict
 ```
 
-> **Windows 提示**：如果系统 `PATH` 中 `coreutils\bin\link.exe` 排在 MSVC `link.exe` 之前，请在 Visual Studio Developer PowerShell 中运行，或在当前终端将 MSVC `bin\Hostx64\x64` 放到 `PATH` 最前面。
+---
 
-## 后续路线
+## Windows 一键安装与卸载
 
-- **Phase 2**：接入完整开源中文词库（如雾凇拼音 `rime-ice` + 现代 N-gram 模型）+ GPUI 非抢焦点悬浮候选窗 Spike 与主题配色系统。
-- **Phase 3**：Windows 极薄 Rust TSF COM DLL + 后台常驻 `azpinyin-daemon`（Named Pipe IPC），达到 Windows 日常主力可用。
-- **Phase 4**：macOS IMKit 薄壳接入，复用全部核心引擎、词库、快捷键与主题配置。
+> 安装前请确保已在根目录编译好 `target\debug\` 产物（`azpinyin-daemon.exe`、`azpinyin-settings.exe`、`azpinyin_tsf.dll`）及 `data\azpinyin.azdict`。
+
+以**管理员身份**打开 PowerShell：
+
+```powershell
+# 1. 编译 Windows 所需产物
+cargo build -p azpinyin-daemon -p azpinyin-settings -p azpinyin-tsf
+
+# 2. 一键安装到 C:\Program Files\azpinyin（含本机自签 uiAccess=true 支持开始菜单搜索框置顶、
+#    UWP/Windows 终端/LPAC 权限、开机静默自启、开始菜单快捷方式，自动迁移并注销旧开发注册）
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1
+
+# 一键卸载（默认保留 %APPDATA%\azpinyin 中的个人配置和自学习词库）
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1
+
+# 彻底卸载（同时清除个人配置和自学习词库）
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUserData
+```
+
+安装完成后：
+- 按 **`Win + Space`** 切换到 **azpinyin 中文拼音** 即可使用；
+- 右键右下角系统托盘图标或在开始菜单打开 **azpinyin 设置中心** 可调整快捷键、应用默认语言规则、主题预览与自学习词库。
+
+> **开发调试模式**：若不安装到 `Program Files`，也可用管理员 PowerShell 运行 `scripts\register-tsf.ps1` 直接注册 `target\debug\azpinyin_tsf.dll` 并启动 `target\debug\azpinyin-daemon.exe`（此时配置读写根目录 `data/`）；注销可使用 `scripts\unregister-tsf.ps1`。
+
+---
+
+## macOS 一键编译、安装与卸载
+
+> 需在 macOS 主机运行，依赖 Rust 工具链与 Xcode Command Line Tools（提供 `swiftc` 与 `codesign`）。
+
+```bash
+# 一键编译并安装（默认 dev profile 已启用 opt-level=2 节省磁盘；加 --release 可启用 LTO + strip）
+./scripts/install-macos.sh
+# ./scripts/install-macos.sh --release
+
+# 一键卸载（默认保留 ~/Library/Application Support/azpinyin/ 中的 config.toml 和 user_dict.tsv）
+./scripts/uninstall-macos.sh
+
+# 彻底卸载（连同清除个人配置与自学习词库）
+./scripts/uninstall-macos.sh --purge
+```
+
+安装脚本会自动完成：
+1. 编译 `azpinyin-daemon`、`azpinyin-settings` 并部署到 `~/Library/Application Support/azpinyin/bin/`（同时复制 `data/azpinyin.azdict` 与 `.gram` 模型，保留已有用户配置与自学习词库）；
+2. 编译原生 Swift IMKit 输入法 `~/Library/Input Methods/AzPinyin.app` 与独立 `WKWebView` 设置中心 `AzPinyin.app/Contents/Helpers/AzPinyinSettings.app`，并执行 Apple Silicon 必需的 ad-hoc `codesign`；
+3. 写入并加载 `~/Library/LaunchAgents/dev.azpinyin.daemon.plist` 实现开机自启与崩溃保活（日志输出到 `~/Library/Logs/azpinyin-daemon.log`）。
+
+首次启用与使用提示：
+- 打开 **系统设置 → 键盘 → 输入法 → 编辑 → `+`**，在 **简体中文** 下添加 **azpinyin 中文拼音**（首次安装如列表未刷新，注销重登一次即可）；
+- 点击顶部菜单栏输入法图标可直接切换中/英文、中/英标点、4 套候选框主题、打开设置中心或重载配置；
+- 默认已开启**单按 `Shift`** 切换中英文；若希望用 `Ctrl + Space` 切换，请在 **系统设置 → 键盘 → 键盘快捷键 → 输入法** 中关闭系统默认的 `Ctrl + Space` 占用。
+
+---
+
+## 配置文件与用户数据路径
+
+| 运行模式 | `config.toml` 与 `user_dict.tsv` 路径 | 词典 / `.gram` 路径 |
+| :--- | :--- | :--- |
+| Windows 安装版（`Program Files`） | `%APPDATA%\azpinyin\` | `C:\Program Files\azpinyin\data\` |
+| macOS 安装版（`install-macos.sh`） | `~/Library/Application Support/azpinyin/` | `~/Library/Application Support/azpinyin/data/` |
+| 本地开发运行（`target/debug/`） | `<repo>/data/` | `<repo>/data/` |
+
+---
+
+## 开发、测试与基准评测
+
+```powershell
+# 运行全量单元测试（40 项测试）
+cargo test --workspace
+
+# 编译全量核心组件与工具
+cargo build -p azpinyin-daemon -p azpinyin-settings -p azpinyin-tsf -p azpinyin-dict-builder -p azpinyin-cli
+
+# 运行内置精简词库基准评测
+cargo run -p azpinyin-cli -- --bench
+
+# 运行 40 句真实大词库 + 万象 .gram 实战评测
+cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/wanxiang-lts-zh-hans.gram --real-bench
+
+# 启动命令行交互测试台（支持 /fuzzy on|off, /space on|off, /punct, /lang, /focus <app> <id>）
+cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/wanxiang-lts-zh-hans.gram
+```
+
+> **Windows 编译环境提示**：如果系统 `PATH` 中 `coreutils\bin\link.exe` 排在 MSVC `link.exe` 之前，请在 Visual Studio Developer PowerShell 中构建，或将 MSVC `bin\Hostx64\x64` 与 Windows SDK `bin\<ver>\x64`（含 `mt.exe`）放到 `PATH` 最前面。
+
+---
+
+## 后续可选演进
+
+- **可选端侧轻量神经重排插件**：基于已预留的 `Reranker` trait，以“默认关闭 + 80–120 ms 防抖异步 + 纯 CPU INT8 + 空闲自动卸载”方式接入轻量本地 ONNX 重排模型。
+- **macOS 实机验证与调优**：在 macOS 上实测 IMKit 候选窗跟随、全屏应用兼容与设置中心体验。

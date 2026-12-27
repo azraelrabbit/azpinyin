@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Cocoa
 import Darwin
 import InputMethodKit
@@ -152,6 +153,15 @@ final class AzPinyinController: IMKInputController {
     private var currentPreedit = ""
     private var tapModifierArmed: UInt16? = nil
     private var tapModifierTime: TimeInterval = 0
+    private var lastSecureMode = false
+
+    private func syncSecureMode(force: Bool = false) {
+        let isSecure = IsSecureEventInputEnabled()
+        if force || isSecure != lastSecureMode {
+            lastSecureMode = isSecure
+            _ = ipc.sendLine("SECURE\t\(isSecure ? 1 : 0)\n")
+        }
+    }
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
@@ -165,6 +175,7 @@ final class AzPinyinController: IMKInputController {
         let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
         let winId = computeStableWindowId(client: client, appId: appId)
         _ = ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n")
+        syncSecureMode(force: true)
         syncThemeFromDaemon()
     }
 
@@ -262,8 +273,12 @@ final class AzPinyinController: IMKInputController {
         }
         let ch = resolveEventChar(event, mods: mods)
 
-        // Feed real surrounding text before caret to daemon when starting a new composition
-        if !isComposingLocally && mods == 0 && (0x41...0x5A).contains(vkey) {
+        // Feed real surrounding text before caret to daemon when starting a new composition or digit-adjacent punctuation
+        let isDigitPunct = ch == "." || ch == ":" || ch == "," || ch == "/"
+        if !isComposingLocally {
+            syncSecureMode()
+        }
+        if !isComposingLocally && mods == 0 && ((0x41...0x5A).contains(vkey) || isDigitPunct) {
             if let ctx = extractPrecedingContext(client: client), !ctx.isEmpty {
                 _ = ipc.sendLine("CTX\t\(wireEsc(ctx))\n")
             }
@@ -272,26 +287,89 @@ final class AzPinyinController: IMKInputController {
         return dispatchKey(vkey: vkey, ch: ch, mods: mods, pressed: true, client: client)
     }
 
-    // MARK: - Native Menu Bar Menu
+    // MARK: - Native macOS Menu Bar Menu (Apple HIG style + SF Symbols)
+
+    private func applySymbol(_ item: NSMenuItem, name: String) {
+        if #available(macOS 11.0, *) {
+            if let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) {
+                img.isTemplate = true
+                item.image = img
+            }
+        }
+    }
 
     override func menu() -> NSMenu! {
         let m = NSMenu(title: "azpinyin")
-        let (langBadge, punctBadge) = queryCurrentBadges()
+        let st = queryCurrentStatus()
         let activeThemeId = queryCurrentThemeId()
 
-        let langLabel = langBadge == "英" ? "切换到中文（当前：英文）" : "切换到英文（当前：中文）"
-        let langItem = NSMenuItem(title: langLabel, action: #selector(menuToggleLanguage(_:)), keyEquivalent: "")
+        // Native non-interactive status header for instant mode visibility without a second menu bar icon
+        var statusParts: [String] = []
+        if st.chinese {
+            statusParts.append(st.traditional ? "繁体中文" : "简体中文")
+            statusParts.append(st.chinesePunct ? "中文标点" : "英文标点")
+        } else {
+            statusParts.append("English")
+        }
+        if st.fullWidth {
+            statusParts.append("全角")
+        }
+        let headerItem = NSMenuItem(
+            title: "当前：\(statusParts.joined(separator: " · "))",
+            action: nil,
+            keyEquivalent: ""
+        )
+        headerItem.isEnabled = false
+        m.addItem(headerItem)
+        m.addItem(.separator())
+
+        let langItem = NSMenuItem(
+            title: st.chinese ? "中文模式" : "英文模式（点击切回中文）",
+            action: #selector(menuToggleLanguage(_:)),
+            keyEquivalent: ""
+        )
         langItem.target = self
+        langItem.state = st.chinese ? .on : .off
+        applySymbol(langItem, name: "globe")
         m.addItem(langItem)
 
-        let punctLabel = punctBadge == "中标" ? "切换到英文标点（当前：中文标点）" : "切换到中文标点（当前：英文标点）"
-        let punctItem = NSMenuItem(title: punctLabel, action: #selector(menuTogglePunctuation(_:)), keyEquivalent: "")
+        let tradItem = NSMenuItem(
+            title: "繁体中文",
+            action: #selector(menuToggleTraditional(_:)),
+            keyEquivalent: "f"
+        )
+        tradItem.keyEquivalentModifierMask = [.control, .shift]
+        tradItem.target = self
+        tradItem.state = st.traditional ? .on : .off
+        applySymbol(tradItem, name: "character.book.closed")
+        m.addItem(tradItem)
+
+        let punctItem = NSMenuItem(
+            title: "中文标点",
+            action: #selector(menuTogglePunctuation(_:)),
+            keyEquivalent: "."
+        )
+        punctItem.keyEquivalentModifierMask = [.control]
         punctItem.target = self
+        punctItem.state = st.chinesePunct ? .on : .off
+        applySymbol(punctItem, name: "quote.opening")
         m.addItem(punctItem)
+
+        let fwItem = NSMenuItem(
+            title: "全角字符",
+            action: #selector(menuToggleFullWidth(_:)),
+            keyEquivalent: " "
+        )
+        fwItem.keyEquivalentModifierMask = [.shift]
+        fwItem.target = self
+        fwItem.state = st.fullWidth ? .on : .off
+        applySymbol(fwItem, name: "textformat")
+        m.addItem(fwItem)
 
         m.addItem(.separator())
 
         let themeMenuItem = NSMenuItem(title: "候选框主题", action: nil, keyEquivalent: "")
+        applySymbol(themeMenuItem, name: "paintpalette")
         let themeSub = NSMenu(title: "候选框主题")
         let presets: [(String, String)] = [
             ("fluent_dark", "Fluent Dark"),
@@ -311,12 +389,23 @@ final class AzPinyinController: IMKInputController {
 
         m.addItem(.separator())
 
-        let settingsItem = NSMenuItem(title: "打开设置中心…", action: #selector(menuOpenSettings(_:)), keyEquivalent: "")
+        let settingsItem = NSMenuItem(
+            title: "设置中心…",
+            action: #selector(menuOpenSettings(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.keyEquivalentModifierMask = [.command]
         settingsItem.target = self
+        applySymbol(settingsItem, name: "gearshape")
         m.addItem(settingsItem)
 
-        let reloadItem = NSMenuItem(title: "重新加载配置", action: #selector(menuReloadConfig(_:)), keyEquivalent: "")
+        let reloadItem = NSMenuItem(
+            title: "重新加载配置",
+            action: #selector(menuReloadConfig(_:)),
+            keyEquivalent: ""
+        )
         reloadItem.target = self
+        applySymbol(reloadItem, name: "arrow.clockwise")
         m.addItem(reloadItem)
 
         return m
@@ -334,6 +423,16 @@ final class AzPinyinController: IMKInputController {
 
     @objc private func menuTogglePunctuation(_ sender: Any?) {
         _ = ipc.sendLine("TOGGLE_PUNCT\n")
+        showPendingPopupIfAny()
+    }
+
+    @objc private func menuToggleTraditional(_ sender: Any?) {
+        _ = ipc.sendLine("TOGGLE_TRAD\n")
+        showPendingPopupIfAny()
+    }
+
+    @objc private func menuToggleFullWidth(_ sender: Any?) {
+        _ = ipc.sendLine("TOGGLE_FULLWIDTH\n")
         showPendingPopupIfAny()
     }
 
@@ -480,11 +579,11 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
-    private func queryCurrentBadges() -> (String, String) {
-        guard let line = ipc.sendLine("GETPOPUP\n") else { return ("中", "En") }
+    private func queryCurrentStatus() -> (chinese: Bool, chinesePunct: Bool, traditional: Bool, fullWidth: Bool) {
+        guard let line = ipc.sendLine("GETSTATUS\n") else { return (true, false, false, false) }
         let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
-        guard parts.count >= 5, parts[0] == "POPUP" else { return ("中", "En") }
-        return (wireUnesc(String(parts[3])), wireUnesc(String(parts[4])))
+        guard parts.count >= 5, parts[0] == "STATUS" else { return (true, false, false, false) }
+        return (parts[1] == "1", parts[2] == "1", parts[3] == "1", parts[4] == "1")
     }
 
     private func queryCurrentThemeId() -> String {

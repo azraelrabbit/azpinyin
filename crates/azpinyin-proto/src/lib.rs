@@ -109,11 +109,17 @@ pub enum DaemonRequest {
     UpdateCaret(CaretRect),
     /// Preceding text immediately before the caret (up to ~12 chars) for true contextual N-gram/reranker disambiguation.
     SetContext(String),
+    /// Notify daemon whether the focused field is a password / secure input box (pauses self-learning).
+    SetSecureMode(bool),
     GetPopup,
     GetTheme,
+    GetStatus,
     SetThemePreset(String),
     ToggleLanguage,
     TogglePunctuation,
+    ToggleTraditional,
+    ToggleFullWidth,
+    OpenSettings,
     ReloadConfig,
     Ping,
 }
@@ -130,6 +136,12 @@ pub enum DaemonResponse {
     },
     Popup(PopupModel),
     Theme(ThemeModel),
+    Status {
+        chinese: bool,
+        chinese_punct: bool,
+        traditional: bool,
+        full_width: bool,
+    },
     Ack,
 }
 
@@ -171,11 +183,16 @@ impl DaemonRequest {
             ),
             Self::UpdateCaret(c) => format!("CARET\t{},{},{},{}\n", c.x, c.y, c.width, c.height),
             Self::SetContext(ctx) => format!("CTX\t{}\n", wire_esc(ctx)),
+            Self::SetSecureMode(sec) => format!("SECURE\t{}\n", if *sec { 1 } else { 0 }),
             Self::GetPopup => "GETPOPUP\n".to_string(),
             Self::GetTheme => "GETTHEME\n".to_string(),
+            Self::GetStatus => "GETSTATUS\n".to_string(),
             Self::SetThemePreset(id) => format!("SETTHEME\t{}\n", wire_esc(id)),
             Self::ToggleLanguage => "TOGGLE_LANG\n".to_string(),
             Self::TogglePunctuation => "TOGGLE_PUNCT\n".to_string(),
+            Self::ToggleTraditional => "TOGGLE_TRAD\n".to_string(),
+            Self::ToggleFullWidth => "TOGGLE_FULLWIDTH\n".to_string(),
+            Self::OpenSettings => "OPEN_SETTINGS\n".to_string(),
             Self::ReloadConfig => "RELOAD\n".to_string(),
             Self::Ping => "PING\n".to_string(),
         }
@@ -220,11 +237,16 @@ impl DaemonRequest {
             }
             "CARET" if parts.len() >= 2 => Some(Self::UpdateCaret(parse_caret(parts[1])?)),
             "CTX" if parts.len() >= 2 => Some(Self::SetContext(wire_unesc(parts[1]))),
+            "SECURE" if parts.len() >= 2 => Some(Self::SetSecureMode(parts[1] == "1")),
             "GETPOPUP" => Some(Self::GetPopup),
             "GETTHEME" => Some(Self::GetTheme),
+            "GETSTATUS" => Some(Self::GetStatus),
             "SETTHEME" if parts.len() >= 2 => Some(Self::SetThemePreset(wire_unesc(parts[1]))),
             "TOGGLE_LANG" => Some(Self::ToggleLanguage),
             "TOGGLE_PUNCT" => Some(Self::TogglePunctuation),
+            "TOGGLE_TRAD" => Some(Self::ToggleTraditional),
+            "TOGGLE_FULLWIDTH" => Some(Self::ToggleFullWidth),
+            "OPEN_SETTINGS" => Some(Self::OpenSettings),
             "RELOAD" => Some(Self::ReloadConfig),
             "PING" => Some(Self::Ping),
             _ => None,
@@ -249,6 +271,18 @@ impl DaemonResponse {
             ),
             Self::Popup(model) => model.encode_line(),
             Self::Theme(theme) => theme.encode_line(),
+            Self::Status {
+                chinese,
+                chinese_punct,
+                traditional,
+                full_width,
+            } => format!(
+                "STATUS\t{}\t{}\t{}\t{}\n",
+                if *chinese { 1 } else { 0 },
+                if *chinese_punct { 1 } else { 0 },
+                if *traditional { 1 } else { 0 },
+                if *full_width { 1 } else { 0 },
+            ),
             Self::Ack => "ACK\n".to_string(),
         }
     }
@@ -274,6 +308,12 @@ impl DaemonResponse {
                 } else {
                     None
                 },
+            }),
+            "STATUS" if parts.len() >= 5 => Some(Self::Status {
+                chinese: parts[1] == "1",
+                chinese_punct: parts[2] == "1",
+                traditional: parts[3] == "1",
+                full_width: parts[4] == "1",
             }),
             "ACK" => Some(Self::Ack),
             _ => None,
@@ -560,10 +600,15 @@ mod tests {
                 width: 1,
                 height: 18,
             }),
+            DaemonRequest::SetSecureMode(true),
             DaemonRequest::GetTheme,
+            DaemonRequest::GetStatus,
             DaemonRequest::SetThemePreset("tokyo_night".to_string()),
             DaemonRequest::ToggleLanguage,
             DaemonRequest::TogglePunctuation,
+            DaemonRequest::ToggleTraditional,
+            DaemonRequest::ToggleFullWidth,
+            DaemonRequest::OpenSettings,
             DaemonRequest::ReloadConfig,
             DaemonRequest::Ping,
         ];
@@ -601,6 +646,12 @@ mod tests {
                 badge_bg: "#2E3440".to_string(),
                 badge_text: "#AECBFA".to_string(),
             }),
+            DaemonResponse::Status {
+                chinese: true,
+                chinese_punct: false,
+                traditional: true,
+                full_width: true,
+            },
             DaemonResponse::Ack,
         ];
         for r in resps {

@@ -11,6 +11,10 @@ pub enum AtomKind {
     FullSyllable {
         syllable: String,
         penalty: f32,
+        /// True when this zero-initial vowel syllable was carved out of a longer valid syllable
+        /// without an apostrophe (e.g. `an` inside `yuan`). Penalized for isolated single-char splits
+        /// (`与+按+生`) while preserving genuine multi-syllable dictionary words (`西安` in `quxianlvyou`).
+        internal_vowel_split: bool,
     },
     /// Jianpin initial (1 letter like "n", "z", "w" or 2 letters "zh"/"ch"/"sh").
     JianpinInitial {
@@ -50,6 +54,7 @@ impl InputLattice {
         enable_mixed_english: bool,
         enable_auto_correct: bool,
     ) -> Self {
+        let orig_bytes = raw_input.as_bytes();
         let raw = raw_input.to_ascii_lowercase();
         let bytes = raw.as_bytes();
         let n = bytes.len();
@@ -59,10 +64,8 @@ impl InputLattice {
             if bytes[start] == b'\'' {
                 continue;
             }
-            // Only allow starting an edge at 0, after '\'', or at positions reachable by some earlier edge.
-            // (We compute forward reachability by checking start == 0 || has_incoming; simpler: build from 0..n
-            // and track reachable array.)
-            let mut max_end = (start + MAX_SYLLABLE_LEN).min(n);
+            // Allow +1 byte length for single repeat-key typo auto-correction (e.g. `zhuangg` -> `zhuang`, `zhonng` -> `zhong`).
+            let mut max_end = (start + MAX_SYLLABLE_LEN + 1).min(n);
             if let Some(rel_apos) = raw[start..max_end].find('\'') {
                 max_end = start + rel_apos;
             }
@@ -73,9 +76,10 @@ impl InputLattice {
                 if !slice.bytes().all(|b| b.is_ascii_alphabetic()) {
                     continue;
                 }
-                if is_valid_syllable(slice) {
+                if end - start <= MAX_SYLLABLE_LEN && is_valid_syllable(slice) {
                     let norm = normalize_syllable(slice);
                     let next_pos = skip_apostrophes(&raw, end);
+                    let internal_vowel_split = is_unseparated_internal_vowel_split(&raw, start, end);
                     for (variant, penalty) in fuzzy.expand_syllable(&norm) {
                         edges_from[start].push(AtomEdge {
                             start,
@@ -84,11 +88,12 @@ impl InputLattice {
                             kind: AtomKind::FullSyllable {
                                 syllable: variant,
                                 penalty,
+                                internal_vowel_split,
                             },
                         });
                     }
                 } else if enable_auto_correct {
-                    if let Some(fixed) = auto_correct_syllable(slice) {
+                    if let Some((fixed, pen)) = auto_correct_syllable(slice) {
                         let next_pos = skip_apostrophes(&raw, end);
                         edges_from[start].push(AtomEdge {
                             start,
@@ -96,7 +101,8 @@ impl InputLattice {
                             next_pos,
                             kind: AtomKind::FullSyllable {
                                 syllable: fixed,
-                                penalty: -0.95,
+                                penalty: pen,
+                                internal_vowel_split: false,
                             },
                         });
                     }
@@ -125,9 +131,12 @@ impl InputLattice {
                     }
                 }
                 // Single-letter initial (only if it is a valid consonant initial, e.g. w, m, z, g, n, h...)
+                // Nasal coda protection: never steal the coda `n` or `g` of an unseparated valid full syllable
+                // (e.g. `hun` in `hunjl` must NOT split into `hu` + jianpin `n` -> "湖南",
+                // and `yuan` in `yuansheng` must NOT split into `yu` + `a` + jianpin `n` -> "与啊女生").
                 if start + 1 <= max_end && !is_unseparated_vowel(bytes, start + 1) {
                     let s1 = &raw[start..start + 1];
-                    if is_valid_initial(s1) {
+                    if is_valid_initial(s1) && !is_nasal_coda_of_prev_syllable(&raw, start) {
                         let next_pos = skip_apostrophes(&raw, start + 1);
                         for (init_var, fz_pen) in fuzzy.expand_initial(s1) {
                             edges_from[start].push(AtomEdge {
@@ -144,12 +153,14 @@ impl InputLattice {
                 }
             }
 
-            // 3. Mixed English exact word edges (length >= 2, does not cross '\'')
+            // 3. Mixed English exact word edges & explicit CamelCase/uppercase developer identifiers
             if enable_mixed_english {
                 let mut en_max = (start + MAX_ENGLISH_LEN).min(n);
                 if let Some(rel_apos) = raw[start..en_max].find('\'') {
                     en_max = start + rel_apos;
                 }
+                let starts_upper = orig_bytes[start].is_ascii_uppercase();
+                let mut matched_ends = Vec::new();
                 for end in (start + 2..=en_max).rev() {
                     let slice = &raw[start..end];
                     if !slice.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -157,16 +168,80 @@ impl InputLattice {
                     }
                     if let Some(entry) = lex.lookup_english_exact(slice) {
                         let next_pos = skip_apostrophes(&raw, end);
+                        let canonical = if starts_upper {
+                            raw_input[start..end].to_string()
+                        } else {
+                            entry.text.to_string()
+                        };
+                        let bonus = if starts_upper { 1.8 } else { 0.0 };
+                        matched_ends.push(end);
                         edges_from[start].push(AtomEdge {
                             start,
                             end,
                             next_pos,
                             kind: AtomKind::EnglishExact {
                                 word_id: entry.id,
-                                canonical: entry.text.to_string(),
-                                weight: entry.weight,
+                                canonical,
+                                weight: entry.weight + bonus,
                             },
                         });
+                    }
+                }
+                // Explicit CamelCase / ALL-CAPS identifier typed mid-sentence via Shift (e.g. `baMyService`, `baMyServicegaiyixia`):
+                // preserve user-cased identifier tokens while respecting word boundaries so trailing lowercase pinyin
+                // (e.g. `baGitHubshang` -> `把 GitHub 上`, `yongOpenAIxie` -> `用 OpenAI 写`) is never swallowed!
+                if starts_upper {
+                    for end in (start + 2..=en_max).rev() {
+                        if matched_ends.contains(&end) {
+                            continue;
+                        }
+                        let orig_slice = &raw_input[start..end];
+                        if !orig_slice.bytes().all(|b| b.is_ascii_alphabetic()) {
+                            continue;
+                        }
+                        // Never swallow lowercase pinyin directly after an already-matched known English word
+                        // (e.g. `GitHub` + `shang` must stay separate unless another uppercase starts, like `GitHubActions`).
+                        if matched_ends.iter().any(|&m| {
+                            m < end
+                                && !raw_input[m..end]
+                                    .bytes()
+                                    .any(|b| b.is_ascii_uppercase())
+                        }) {
+                            continue;
+                        }
+                        let upper_count = orig_slice
+                            .bytes()
+                            .filter(|b| b.is_ascii_uppercase())
+                            .count();
+                        if upper_count >= 2 || end == en_max {
+                            // Inspect the trailing CamelCase segment (from the last uppercase transition to `end`)
+                            let seg_start = last_camel_segment_start(orig_slice);
+                            let last_seg = &orig_slice[seg_start..];
+                            let last_seg_lower = last_seg.to_ascii_lowercase();
+                            let clean_boundary = (last_seg.len() >= 2
+                                && last_seg.bytes().all(|b| b.is_ascii_uppercase()))
+                                || lex.lookup_english_exact(&last_seg_lower).is_some();
+
+                            let weight = if upper_count >= 2 && clean_boundary {
+                                -4.0
+                            } else {
+                                // Charge per-byte OOV cost on unrecognized trailing segment so valid trailing
+                                // Chinese pinyin (`xie`, `shang`, `de`) splits off cleanly, while pure OOV
+                                // identifiers (`MyXyz`) still win when no Chinese parse exists.
+                                -6.5 - 1.8 * (last_seg.len() as f32)
+                            };
+                            let next_pos = skip_apostrophes(&raw, end);
+                            edges_from[start].push(AtomEdge {
+                                start,
+                                end,
+                                next_pos,
+                                kind: AtomKind::EnglishExact {
+                                    word_id: u32::MAX,
+                                    canonical: orig_slice.to_string(),
+                                    weight,
+                                },
+                            });
+                        }
                     }
                 }
             }
@@ -192,6 +267,31 @@ pub fn skip_apostrophes(s: &str, mut pos: usize) -> usize {
     pos
 }
 
+/// Find the byte index where the final CamelCase word or trailing ALL-CAPS acronym begins:
+/// - `"MyService"` -> index of `"Service"`
+/// - `"OpenAI"` -> index of `"AI"`
+/// - `"HTTPServer"` -> index of `"Server"`
+/// - `"GitHubshang"` -> index of `"Hubshang"`
+fn last_camel_segment_start(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    if bytes[bytes.len() - 1].is_ascii_uppercase() {
+        let mut i = bytes.len() - 1;
+        while i > 0 && bytes[i - 1].is_ascii_uppercase() {
+            i -= 1;
+        }
+        return i;
+    }
+    for i in (0..bytes.len()).rev() {
+        if bytes[i].is_ascii_uppercase() {
+            return i;
+        }
+    }
+    0
+}
+
 fn is_unseparated_vowel(bytes: &[u8], pos: usize) -> bool {
     matches!(
         bytes.get(pos),
@@ -199,23 +299,125 @@ fn is_unseparated_vowel(bytes: &[u8], pos: usize) -> bool {
     )
 }
 
-/// Auto-correct common fast-typing Mandarin pinyin mistakes (`gn`->`ng`, `mg`->`ng`, `iou`->`iu`, `uei`->`ui`, `uen`->`un`).
-fn auto_correct_syllable(slice: &str) -> Option<String> {
+/// Returns true when `raw[start]` is `'n'` or `'g'` immediately following an unseparated prefix
+/// that together with `raw[start]` forms a valid Mandarin syllable ending in `-n` or `-ng`
+/// (e.g. `hu` + `n` = `hun`, `shan` + `g` = `shang`, `yua` + `n` = `yuan`).
+fn is_nasal_coda_of_prev_syllable(raw: &str, start: usize) -> bool {
+    let bytes = raw.as_bytes();
+    if start == 0 || !matches!(bytes[start], b'n' | b'g') || bytes[start - 1] == b'\'' {
+        return false;
+    }
+    let min_prev = start.saturating_sub(MAX_SYLLABLE_LEN - 1);
+    for prev in (min_prev..start).rev() {
+        if bytes[prev] == b'\'' {
+            break;
+        }
+        if is_valid_syllable(&raw[prev..=start]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when a zero-initial vowel syllable `raw[start..end]` starts directly after a vowel
+/// without a preceding `'` inside a longer valid single syllable (e.g. `yu`+`an` / `yu`+`a` inside `yuan`).
+/// Deliberately excludes consonant-to-vowel boundaries like `fang`+`an` (`方案`) or `tian`+`an` (`天安`).
+fn is_unseparated_internal_vowel_split(raw: &str, start: usize, end: usize) -> bool {
+    let bytes = raw.as_bytes();
+    if start == 0 || !is_unseparated_vowel(bytes, start - 1) {
+        return false;
+    }
+    if !matches!(bytes[start], b'a' | b'e' | b'o') {
+        return false;
+    }
+    let min_prev = start.saturating_sub(MAX_SYLLABLE_LEN - 1);
+    let max_ext = (end + 2).min(bytes.len());
+    for prev in (min_prev..start).rev() {
+        if bytes[prev] == b'\'' {
+            break;
+        }
+        for ext in end..=max_ext {
+            if raw[prev..ext].contains('\'') {
+                break;
+            }
+            if is_valid_syllable(&raw[prev..ext]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Auto-correct common fast-typing Mandarin pinyin mistakes:
+/// 1. Nasal/medial typos (`gn`->`ng`, `mg`->`ng`, `iou`->`iu`, `uei`->`ui`, `uen`->`un`)
+/// 2. Unambiguous vowel/final transpositions (`ain`->`ian`, `aun`->`uan`, `aing`->`iang`,
+///    `aung`->`uang`, `oing`->`iong`, `eu`->`ue`, `jei/qei/xei`->`jie/qie/xie`)
+/// 3. Retroflex initial swaps (`hz`->`zh`, `hc`->`ch`, `hs`->`sh`)
+/// 4. Single accidental repeat-key collapse (`zhonng`->`zhong`, `shuu`->`shu`, `nii`->`ni`)
+fn auto_correct_syllable(slice: &str) -> Option<(String, f32)> {
     if slice.len() < 3 {
         return None;
     }
-    let candidates = [
-        slice.strip_suffix("gn").map(|p| format!("{p}ng")),
-        slice.strip_suffix("mg").map(|p| format!("{p}ng")),
-        slice.strip_suffix("iou").map(|p| format!("{p}iu")),
-        slice.strip_suffix("uei").map(|p| format!("{p}ui")),
-        slice.strip_suffix("uen").map(|p| format!("{p}un")),
+
+    // 1 & 2. Unambiguous suffix/final transpositions & medial fixes
+    let suffix_fixes: [(&str, &str); 11] = [
+        ("gn", "ng"),
+        ("mg", "ng"),
+        ("iou", "iu"),
+        ("uei", "ui"),
+        ("uen", "un"),
+        ("aing", "iang"),
+        ("aung", "uang"),
+        ("oing", "iong"),
+        ("ain", "ian"),
+        ("aun", "uan"),
+        ("eu", "ue"),
     ];
-    for cand in candidates.into_iter().flatten() {
-        if is_valid_syllable(&cand) {
-            return Some(normalize_syllable(&cand));
+    for (bad, good) in suffix_fixes {
+        if let Some(prefix) = slice.strip_suffix(bad) {
+            if !prefix.is_empty() {
+                let cand = format!("{prefix}{good}");
+                if is_valid_syllable(&cand) {
+                    return Some((normalize_syllable(&cand), -0.95));
+                }
+            }
         }
     }
+    // `jei/qei/xei` -> `jie/qie/xie` (unambiguous since j/q/x never take `ei`)
+    if let Some(rest) = slice.strip_suffix("ei") {
+        if matches!(rest, "j" | "q" | "x") {
+            let cand = format!("{rest}ie");
+            if is_valid_syllable(&cand) {
+                return Some((normalize_syllable(&cand), -0.95));
+            }
+        }
+    }
+
+    // 3. Retroflex initial swaps (`hz`->`zh`, `hc`->`ch`, `hs`->`sh`)
+    for (bad, good) in [("hz", "zh"), ("hc", "ch"), ("hs", "sh")] {
+        if let Some(rest) = slice.strip_prefix(bad) {
+            if !rest.is_empty() {
+                let cand = format!("{good}{rest}");
+                if is_valid_syllable(&cand) {
+                    return Some((normalize_syllable(&cand), -1.05));
+                }
+            }
+        }
+    }
+
+    // 4. Single accidental repeat-key collapse (e.g. `zhonng`->`zhong`, `nni`->`ni`, `shuu`->`shu`)
+    let bytes = slice.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i] == bytes[i + 1] {
+            let mut collapsed = String::with_capacity(slice.len() - 1);
+            collapsed.push_str(&slice[..i]);
+            collapsed.push_str(&slice[i + 1..]);
+            if collapsed.len() >= 2 && is_valid_syllable(&collapsed) {
+                return Some((normalize_syllable(&collapsed), -1.35));
+            }
+        }
+    }
+
     None
 }
 
@@ -256,9 +458,59 @@ mod tests {
         let lex = build_seed_lexicon();
         let lat = InputLattice::build("zhognguo", &lex, &FuzzyConfig::none(), true, true, true);
         let has_zhong = lat.edges_from[0].iter().any(|e| {
-            matches!(&e.kind, AtomKind::FullSyllable { syllable, penalty } if syllable == "zhong" && *penalty < 0.0)
+            matches!(&e.kind, AtomKind::FullSyllable { syllable, penalty, .. } if syllable == "zhong" && *penalty < 0.0)
                 && e.next_pos == 5
         });
         assert!(has_zhong);
+    }
+
+    #[test]
+    fn blocks_nasal_coda_jianpin_stealing_and_penalizes_internal_vowel_splits() {
+        let lex = build_seed_lexicon();
+        // `hunjl`: 'n' at offset 2 is coda of `hun`, must NOT become JianpinInitial("n")
+        let lat_hun = InputLattice::build("hunjl", &lex, &FuzzyConfig::none(), true, true, true);
+        let has_stolen_n = lat_hun.edges_from[2]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "n"));
+        assert!(!has_stolen_n, "coda 'n' of `hun` must not be stolen as jianpin initial");
+
+        // Explicit apostrophe `hu'njl` still allows jianpin 'n'
+        let lat_apos = InputLattice::build("hu'njl", &lex, &FuzzyConfig::none(), true, true, true);
+        let has_explicit_n = lat_apos.edges_from[3]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "n"));
+        assert!(has_explicit_n);
+
+        // `yuansheng`: 'n' at offset 3 must NOT be jianpin, and `an` at offset 2 must be penalized
+        let lat_ys = InputLattice::build("yuansheng", &lex, &FuzzyConfig::none(), true, true, true);
+        let ys_stolen_n = lat_ys.edges_from[3]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "n"));
+        assert!(!ys_stolen_n);
+        let an_marked_split = lat_ys.edges_from[2]
+            .iter()
+            .any(|e| matches!(
+                &e.kind,
+                AtomKind::FullSyllable { syllable, internal_vowel_split: true, .. } if syllable == "an"
+            ));
+        assert!(an_marked_split, "unseparated internal split `yu`+`an` should be flagged");
+    }
+
+    #[test]
+    fn auto_corrects_repeat_keys_transpositions_and_initial_swaps() {
+        let lex = build_seed_lexicon();
+        for (input, expected_syl, end_pos) in [
+            ("zhonngguo", "zhong", 6usize),
+            ("xainzai", "xian", 4usize),
+            ("hsiqing", "shi", 3usize),
+            ("yaun", "yuan", 4usize),
+        ] {
+            let lat = InputLattice::build(input, &lex, &FuzzyConfig::none(), true, true, true);
+            let ok = lat.edges_from[0].iter().any(|e| {
+                e.next_pos == end_pos
+                    && matches!(&e.kind, AtomKind::FullSyllable { syllable, penalty, .. } if syllable == expected_syl && *penalty < 0.0)
+            });
+            assert!(ok, "expected `{input}` -> `{expected_syl}` (0..{end_pos})");
+        }
     }
 }

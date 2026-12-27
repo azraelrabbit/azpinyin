@@ -1,11 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use azpinyin_config::{AppConfig, Theme};
 use azpinyin_core::{LanguageMode, PunctuationMode, StateScope};
-use azpinyin_lm::UserDict;
+use azpinyin_lm::{GramModel, UserDict};
 use azpinyin_proto::{send_ipc_request, DaemonRequest};
 
 #[cfg(windows)]
@@ -47,6 +53,7 @@ fn main() {
         if let Err(e) = win_webview2::run_webview2_settings(config_path) {
             eprintln!("Failed to open WebView2 settings window: {e}");
         }
+        cancel_active_gram_download();
     }
 
     #[cfg(not(windows))]
@@ -72,6 +79,7 @@ fn run_stdio_bridge(config_path: &Path) {
             break;
         }
     }
+    cancel_active_gram_download();
 }
 
 fn bridge_esc(s: &str) -> String {
@@ -243,6 +251,48 @@ pub fn handle_bridge_message(msg: &str, config_path: &Path) -> String {
             Err(e) => return format!("ERROR:导入失败: {e}"),
         }
     }
+    if msg == "LIST_GRAMS" {
+        return format!("GRAMS:{}", grams_to_json(config_path));
+    }
+    if msg == "GRAM_STATUS" {
+        return format!("GRAMSTATUS:{}", gram_download_status_json());
+    }
+    if msg == "CANCEL_GRAM_DOWNLOAD" {
+        cancel_active_gram_download();
+        return format!("GRAMS:{}", grams_to_json(config_path));
+    }
+    if let Some(selected) = msg.strip_prefix("SELECT_GRAM:") {
+        let sel = selected.trim();
+        let mut cfg = AppConfig::load_or_default(config_path);
+        cfg.gram_model = if sel.is_empty() {
+            "auto".to_string()
+        } else {
+            sel.to_string()
+        };
+        return match cfg.save(config_path) {
+            Ok(()) => {
+                let _ = send_ipc_request(&DaemonRequest::ReloadConfig);
+                format!("GRAMS:{}", grams_to_json(config_path))
+            }
+            Err(e) => format!("ERROR:切换语言模型失败: {e}"),
+        };
+    }
+    if let Some(payload) = msg.strip_prefix("DOWNLOAD_GRAM:") {
+        let mut parts = payload.splitn(3, '\t');
+        let filename = parts.next().unwrap_or("").trim();
+        let url = parts.next().unwrap_or("").trim();
+        let approx_bytes: u64 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        if let Err(e) = start_gram_download(config_path, filename, url, approx_bytes) {
+            return format!("ERROR:{e}");
+        }
+        return format!("GRAMS:{}", grams_to_json(config_path));
+    }
+    if let Some(filename) = msg.strip_prefix("DELETE_GRAM:") {
+        if let Err(e) = delete_local_gram(config_path, filename.trim()) {
+            return format!("ERROR:{e}");
+        }
+        return format!("GRAMS:{}", grams_to_json(config_path));
+    }
     if let Some(toml_body) = msg.strip_prefix("SAVE:") {
         let parsed = AppConfig::from_toml(toml_body);
         return match parsed.save(config_path) {
@@ -345,20 +395,26 @@ pub fn config_to_json(cfg: &AppConfig) -> String {
             "\"state_scope\":\"{}\",",
             "\"default_language\":\"{}\",",
             "\"default_punctuation\":\"{}\",",
+            "\"default_traditional\":{},",
+            "\"traditional_style\":\"{}\",",
             "\"page_size\":{},",
             "\"enable_jianpin\":{},",
             "\"enable_mixed_english\":{},",
             "\"enable_auto_correct\":{},",
             "\"auto_space_cn_en\":{},",
+            "\"enable_emoji_suggestions\":{},",
+            "\"auto_halfwidth_punct_after_digit\":{},",
             "\"enable_dynamic_rank\":{},",
             "\"enable_self_learning\":{},",
             "\"enable_vmode\":{},",
+            "\"gram_model\":\"{}\",",
             "\"fuzzy\":{{",
             "\"z_zh\":{},\"c_ch\":{},\"s_sh\":{},\"l_n\":{},\"f_h\":{},\"r_l\":{},",
             "\"an_ang\":{},\"en_eng\":{},\"in_ing\":{},\"ian_iang\":{},\"uan_uang\":{}",
             "}},",
             "\"keymap\":{{",
             "\"toggle_punctuation\":\"{}\",",
+            "\"toggle_traditional\":\"{}\",",
             "\"toggle_lang_ctrl_space\":{},",
             "\"toggle_lang_shift\":{},",
             "\"toggle_lang_ctrl\":{},",
@@ -388,14 +444,19 @@ pub fn config_to_json(cfg: &AppConfig) -> String {
         scope,
         lang,
         punct,
+        cfg.default_traditional,
+        cfg.traditional_style.as_str(),
         cfg.page_size,
         cfg.enable_jianpin,
         cfg.enable_mixed_english,
         cfg.enable_auto_correct,
         cfg.auto_space_cn_en,
+        cfg.enable_emoji_suggestions,
+        cfg.auto_halfwidth_punct_after_digit,
         cfg.enable_dynamic_rank,
         cfg.enable_self_learning,
         cfg.enable_vmode,
+        json_esc(&cfg.gram_model),
         cfg.fuzzy.z_zh,
         cfg.fuzzy.c_ch,
         cfg.fuzzy.s_sh,
@@ -408,6 +469,7 @@ pub fn config_to_json(cfg: &AppConfig) -> String {
         cfg.fuzzy.ian_iang,
         cfg.fuzzy.uan_uang,
         json_esc(&cfg.key_toggle_punctuation),
+        json_esc(&cfg.key_toggle_traditional),
         cfg.toggle_lang_ctrl_space,
         cfg.toggle_lang_shift,
         cfg.toggle_lang_ctrl,
@@ -430,6 +492,571 @@ pub fn config_to_json(cfg: &AppConfig) -> String {
         snippets.join(","),
         presets.join(","),
     )
+}
+
+struct GramCatalogEntry {
+    id: &'static str,
+    name: &'static str,
+    filename: &'static str,
+    approx_bytes: u64,
+    desc: &'static str,
+    url: &'static str,
+}
+
+const GRAM_CATALOG: &[GramCatalogEntry] = &[
+    GramCatalogEntry {
+        id: "wanxiang-lts-zh-hans",
+        name: "万象 LTS 简体增强模型（推荐）",
+        filename: "wanxiang-lts-zh-hans.gram",
+        approx_bytes: 384_000_000,
+        desc: "大规模现代中文语料训练，整句与现代口语极佳；零拷贝 mmap 仅占 ~1-2 MB 私有内存",
+        url: "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+    },
+    GramCatalogEntry {
+        id: "wanxiang-lts-zh-hant",
+        name: "万象 LTS 繁体增强模型",
+        filename: "wanxiang-lts-zh-hant.gram",
+        approx_bytes: 185_000_000,
+        desc: "面向繁体中文语境的万象 LTS 语法模型（按需下载）",
+        url: "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hant.gram",
+    },
+    GramCatalogEntry {
+        id: "rime-essay-zh-hans",
+        name: "Rime 官方轻量模型（zh-hans-t-essay-bgw）",
+        filename: "zh-hans-t-essay-bgw.gram",
+        approx_bytes: 40_925_228,
+        desc: "经典轻量八股文语法模型，体积仅约 39 MB，下载最快",
+        url: "https://github.com/lotem/rime-octagram-data/releases/latest/download/zh-hans-t-essay-bgw.gram",
+    },
+];
+
+#[derive(Default)]
+struct GramDownloadState {
+    active: bool,
+    filename: String,
+    downloaded_bytes: u64,
+    approx_bytes: u64,
+    finished: bool,
+    message: String,
+    error: String,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+static GRAM_DL_STATE: OnceLock<Mutex<GramDownloadState>> = OnceLock::new();
+
+fn gram_dl_state() -> &'static Mutex<GramDownloadState> {
+    GRAM_DL_STATE.get_or_init(|| Mutex::new(GramDownloadState::default()))
+}
+
+fn is_safe_gram_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".gram")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn user_models_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("models"))
+        .unwrap_or_else(|| PathBuf::from("data/models"))
+}
+
+fn candidate_gram_dirs(config_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let models = user_models_dir(config_path);
+    dirs.push(models);
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let raw = parent.join("raw");
+            if !dirs.contains(&raw) {
+                dirs.push(raw);
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..4 {
+            let Some(d) = dir else {
+                break;
+            };
+            let cand = d.join("data").join("raw");
+            if cand.is_dir() && !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+            dir = d.parent();
+        }
+    }
+    let rel_raw = PathBuf::from("data/raw");
+    if rel_raw.is_dir() && !dirs.contains(&rel_raw) {
+        dirs.push(rel_raw);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = env::var("HOME") {
+        let sup = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("azpinyin")
+            .join("data")
+            .join("raw");
+        if sup.is_dir() && !dirs.contains(&sup) {
+            dirs.push(sup);
+        }
+    }
+    dirs
+}
+
+struct DiscoveredGram {
+    filename: String,
+    size_bytes: u64,
+    path: PathBuf,
+    removable: bool,
+}
+
+fn scan_installed_grams(config_path: &Path) -> BTreeMap<String, DiscoveredGram> {
+    let writable_dir = user_models_dir(config_path);
+    let mut found: BTreeMap<String, DiscoveredGram> = BTreeMap::new();
+    for dir in candidate_gram_dirs(config_path) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let is_writable = dir == writable_dir;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("gram") {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if size_bytes == 0 {
+                continue;
+            }
+            found.entry(fname.clone()).or_insert(DiscoveredGram {
+                filename: fname,
+                size_bytes,
+                path: p,
+                removable: is_writable,
+            });
+        }
+    }
+    found
+}
+
+fn resolve_active_gram_name(selected: &str, found: &BTreeMap<String, DiscoveredGram>) -> String {
+    let trimmed = selected.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return String::new();
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        for pref in ["wanxiang-lts-zh-hans.gram", "zh-hans-t-essay-bgw.gram"] {
+            if found.contains_key(pref) {
+                return pref.to_string();
+            }
+        }
+        return found.keys().next().cloned().unwrap_or_default();
+    }
+    if found.contains_key(trimmed) {
+        return trimmed.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() && p.is_file() {
+        return p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_string();
+    }
+    String::new()
+}
+
+fn gram_download_status_json() -> String {
+    let st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        r#"{{"active":{},"filename":"{}","downloaded_bytes":{},"approx_bytes":{},"finished":{},"message":"{}","error":"{}"}}"#,
+        st.active,
+        json_esc(&st.filename),
+        st.downloaded_bytes,
+        st.approx_bytes,
+        st.finished,
+        json_esc(&st.message),
+        json_esc(&st.error),
+    )
+}
+
+fn grams_to_json(config_path: &Path) -> String {
+    let cfg = AppConfig::load_or_default(config_path);
+    let models_dir = user_models_dir(config_path);
+    let found = scan_installed_grams(config_path);
+    let active_resolved = resolve_active_gram_name(&cfg.gram_model, &found);
+
+    let catalog: Vec<String> = GRAM_CATALOG
+        .iter()
+        .map(|item| {
+            let inst = found.get(item.filename);
+            format!(
+                r#"{{"id":"{}","name":"{}","filename":"{}","approx_bytes":{},"desc":"{}","url":"{}","installed":{},"size_bytes":{},"path":"{}","removable":{}}}"#,
+                json_esc(item.id),
+                json_esc(item.name),
+                json_esc(item.filename),
+                item.approx_bytes,
+                json_esc(item.desc),
+                json_esc(item.url),
+                inst.is_some(),
+                inst.map(|d| d.size_bytes).unwrap_or(0),
+                json_esc(&inst.map(|d| d.path.to_string_lossy().into_owned()).unwrap_or_default()),
+                inst.map(|d| d.removable).unwrap_or(false),
+            )
+        })
+        .collect();
+
+    let local_files: Vec<String> = found
+        .values()
+        .map(|d| {
+            format!(
+                r#"{{"filename":"{}","size_bytes":{},"path":"{}","removable":{}}}"#,
+                json_esc(&d.filename),
+                d.size_bytes,
+                json_esc(&d.path.to_string_lossy()),
+                d.removable
+            )
+        })
+        .collect();
+
+    format!(
+        r#"{{"selected":"{}","active_resolved":"{}","models_dir":"{}","catalog":[{}],"local_files":[{}],"download":{}}}"#,
+        json_esc(&cfg.gram_model),
+        json_esc(&active_resolved),
+        json_esc(&models_dir.to_string_lossy()),
+        catalog.join(","),
+        local_files.join(","),
+        gram_download_status_json(),
+    )
+}
+
+fn cancel_active_gram_download() {
+    let mut st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(flag) = st.cancel.as_ref() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    if st.active {
+        st.message = "正在取消下载…".to_string();
+    }
+}
+
+fn replace_file_with_daemon_unmap(
+    part_path: &Path,
+    target_path: &Path,
+    config_path: &Path,
+) -> Result<(), String> {
+    if target_path.exists() && std::fs::remove_file(target_path).is_err() {
+        // On Windows, `azpinyin-daemon` may hold an active read-only mmap on `target_path`.
+        // Temporarily unload `.gram` in daemon, swap the file atomically, then let caller select & reload it.
+        let mut tmp_cfg = AppConfig::load_or_default(config_path);
+        let prev = tmp_cfg.gram_model.clone();
+        tmp_cfg.gram_model = "none".to_string();
+        let _ = tmp_cfg.save(config_path);
+        let _ = send_ipc_request(&DaemonRequest::ReloadConfig);
+        thread::sleep(Duration::from_millis(120));
+        if let Err(e) = std::fs::remove_file(target_path) {
+            tmp_cfg.gram_model = prev;
+            let _ = tmp_cfg.save(config_path);
+            let _ = send_ipc_request(&DaemonRequest::ReloadConfig);
+            return Err(format!("无法覆盖正在使用的旧模型文件: {e}"));
+        }
+    }
+    std::fs::rename(part_path, target_path).map_err(|e| format!("保存模型文件失败: {e}"))
+}
+
+fn delete_local_gram(config_path: &Path, filename: &str) -> Result<(), String> {
+    if !is_safe_gram_filename(filename) {
+        return Err("非法模型文件名".to_string());
+    }
+    let target = user_models_dir(config_path).join(filename);
+    if !target.is_file() {
+        return Err("仅支持删除通过设置中心下载到用户目录的 .gram 文件".to_string());
+    }
+
+    // If this model may be currently active, unload first so Windows releases mmap handle cleanly
+    let mut cfg = AppConfig::load_or_default(config_path);
+    let was_selected = cfg.gram_model == filename || cfg.gram_model.eq_ignore_ascii_case("auto");
+    if was_selected {
+        cfg.gram_model = "none".to_string();
+        let _ = cfg.save(config_path);
+        let _ = send_ipc_request(&DaemonRequest::ReloadConfig);
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    let res = std::fs::remove_file(&target).map_err(|e| format!("删除失败: {e}"));
+    if was_selected {
+        cfg.gram_model = "auto".to_string();
+        let _ = cfg.save(config_path);
+        let _ = send_ipc_request(&DaemonRequest::ReloadConfig);
+    }
+    res
+}
+
+fn start_gram_download(
+    config_path: &Path,
+    filename: &str,
+    url: &str,
+    approx_bytes: u64,
+) -> Result<(), String> {
+    if !is_safe_gram_filename(filename) {
+        return Err("模型文件名必须以 .gram 结尾且仅包含字母、数字、点、横杠或下划线".to_string());
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("下载地址必须以 https:// 或 http:// 开头".to_string());
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.active {
+            return Err(format!("正在下载 {}，请等待完成或先取消", st.filename));
+        }
+        st.active = true;
+        st.filename = filename.to_string();
+        st.downloaded_bytes = 0;
+        st.approx_bytes = approx_bytes;
+        st.finished = false;
+        st.message = format!("正在连接并下载 {filename}…");
+        st.error.clear();
+        st.cancel = Some(Arc::clone(&cancel));
+    }
+
+    let models_dir = user_models_dir(config_path);
+    let cfg_path = config_path.to_path_buf();
+    let fname = filename.to_string();
+    let url_owned = url.to_string();
+
+    thread::spawn(move || {
+        let result: Result<String, String> = (|| {
+            std::fs::create_dir_all(&models_dir)
+                .map_err(|e| format!("创建模型目录失败: {e}"))?;
+            let part_path = models_dir.join(format!("{fname}.part"));
+            let target_path = models_dir.join(&fname);
+            let _ = std::fs::remove_file(&part_path);
+
+            let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+            let mut cmd = Command::new(curl_bin);
+            cmd.args([
+                "-fL",
+                "--connect-timeout",
+                "15",
+                "--retry",
+                "2",
+                "--silent",
+                "--show-error",
+            ]);
+            if let Some(proxy) = detect_system_http_proxy() {
+                cmd.arg("--proxy").arg(proxy);
+            }
+            cmd.arg("--output")
+                .arg(&part_path)
+                .arg(&url_owned)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("无法启动系统下载工具 {curl_bin}: {e}"))?;
+
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err("已取消下载".to_string());
+                }
+
+                if let Ok(meta) = std::fs::metadata(&part_path) {
+                    let mut st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                    st.downloaded_bytes = meta.len();
+                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                    if st.approx_bytes > 0 {
+                        let pct = ((meta.len() as f64 / st.approx_bytes as f64) * 100.0).min(99.0);
+                        st.message = format!("正在下载 {fname}：{mb:.1} MB ({pct:.0}%)");
+                    } else {
+                        st.message = format!("正在下载 {fname}：{mb:.1} MB");
+                    }
+                }
+
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            let mut err_txt = String::new();
+                            if let Some(mut se) = child.stderr.take() {
+                                use std::io::Read;
+                                let _ = se.read_to_string(&mut err_txt);
+                            }
+                            let _ = std::fs::remove_file(&part_path);
+                            let detail = err_txt.trim();
+                            return Err(if detail.is_empty() {
+                                format!("下载失败（curl 退出码 {:?}），建议切换镜像源重试", status.code())
+                            } else {
+                                format!("下载失败：{detail}")
+                            });
+                        }
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(250)),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(format!("等待下载进程失败: {e}"));
+                    }
+                }
+            }
+
+            {
+                let mut st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.message = format!("正在校验 {fname} 二进制格式…");
+            }
+            // Validate downloaded file is a real Rime::Grammar/1.0 binary before replacing
+            {
+                let parsed = GramModel::load(&part_path)
+                    .map_err(|e| format!("模型校验失败（下载文件可能损坏或被代理页拦截）: {e}"))?;
+                if parsed.unit_count() == 0 {
+                    return Err("模型校验失败：Double-Array 节点为空".to_string());
+                }
+            }
+
+            replace_file_with_daemon_unmap(&part_path, &target_path, &cfg_path)?;
+
+            // Auto-select downloaded model and hot-reload daemon immediately
+            let mut cfg = AppConfig::load_or_default(&cfg_path);
+            cfg.gram_model = fname.clone();
+            let _ = cfg.save(&cfg_path);
+            let notified = send_ipc_request(&DaemonRequest::ReloadConfig).is_some();
+
+            Ok(if notified {
+                format!("已下载并热切换至 {fname}！")
+            } else {
+                format!("已下载并选中 {fname}（下次启动后台引擎自动生效）")
+            })
+        })();
+
+        let mut st = gram_dl_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.active = false;
+        st.finished = true;
+        st.cancel = None;
+        match result {
+            Ok(msg) => {
+                st.message = msg;
+                st.error.clear();
+            }
+            Err(err) => {
+                st.error = err;
+                st.message.clear();
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn detect_system_http_proxy() -> Option<String> {
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = env::var(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            REG_VALUE_TYPE,
+        };
+        let mut hkey = HKEY::default();
+        let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey) }.is_ok()
+        {
+            let mut enabled: u32 = 0;
+            let mut en_len = std::mem::size_of::<u32>() as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            let is_enabled = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    w!("ProxyEnable"),
+                    None,
+                    Some(&mut ty),
+                    Some(&mut enabled as *mut u32 as *mut u8),
+                    Some(&mut en_len),
+                )
+            }
+            .is_ok()
+                && enabled != 0;
+
+            let mut proxy_out = None;
+            if is_enabled {
+                let mut buf = [0u16; 256];
+                let mut byte_len = (buf.len() * 2) as u32;
+                if unsafe {
+                    RegQueryValueExW(
+                        hkey,
+                        w!("ProxyServer"),
+                        None,
+                        Some(&mut ty),
+                        Some(buf.as_mut_ptr() as *mut u8),
+                        Some(&mut byte_len),
+                    )
+                }
+                .is_ok()
+                    && byte_len >= 2
+                {
+                    let units = (byte_len as usize / 2).min(buf.len());
+                    let s = String::from_utf16_lossy(&buf[..units])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !s.is_empty() {
+                        // ProxyServer may be `127.0.0.1:7890` or `http=127.0.0.1:7890;https=127.0.0.1:7890`
+                        let picked = if s.contains('=') {
+                            s.split(';')
+                                .find_map(|seg| seg.strip_prefix("https="))
+                                .or_else(|| s.split(';').find_map(|seg| seg.strip_prefix("http=")))
+                                .unwrap_or(&s)
+                                .to_string()
+                        } else {
+                            s
+                        };
+                        if !picked.is_empty() {
+                            proxy_out = Some(if picked.contains("://") {
+                                picked
+                            } else {
+                                format!("http://{picked}")
+                            });
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return proxy_out;
+        }
+    }
+    None
 }
 
 fn json_esc(s: &str) -> String {
@@ -474,10 +1101,10 @@ mod win_webview2 {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
-        GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassExW, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-        GWLP_USERDATA, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_SIZE,
-        WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        GetWindowLongPtrW, LoadCursorW, LoadImageW, PostQuitMessage, RegisterClassExW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        CW_USEDEFAULT, GWLP_USERDATA, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
+        SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WM_DESTROY, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
     };
 
     use super::{handle_bridge_message, INDEX_HTML};
@@ -495,11 +1122,26 @@ mod win_webview2 {
         }
 
         let hinst: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+        let app_icon = unsafe {
+            LoadImageW(
+                Some(hinst),
+                PCWSTR(101usize as *const u16),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+        };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst,
+            hIcon: app_icon,
+            hIconSm: app_icon,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
             lpszClassName: CLASS_NAME,
             ..Default::default()
@@ -733,5 +1375,30 @@ mod tests {
         let wire = bridge_esc(sample);
         assert!(!wire.contains('\n') && !wire.contains('\r'));
         assert_eq!(bridge_unesc(&wire), sample);
+    }
+
+    #[test]
+    fn bridge_gram_list_select_and_filename_safety() {
+        assert!(is_safe_gram_filename("wanxiang-lts-zh-hans.gram"));
+        assert!(!is_safe_gram_filename("../evil.gram"));
+        assert!(!is_safe_gram_filename("a/b.gram"));
+        assert!(!is_safe_gram_filename("not_a_gram.txt"));
+
+        let tmp_cfg = std::env::temp_dir().join("azpinyin_gram_bridge_test.toml");
+        let _ = std::fs::remove_file(&tmp_cfg);
+
+        let list = handle_bridge_message("LIST_GRAMS", &tmp_cfg);
+        assert!(list.starts_with("GRAMS:"));
+        assert!(list.contains("wanxiang-lts-zh-hans.gram"));
+        assert!(list.contains("zh-hans-t-essay-bgw.gram"));
+
+        let sel = handle_bridge_message("SELECT_GRAM:none", &tmp_cfg);
+        assert!(sel.starts_with("GRAMS:"));
+        assert!(sel.contains("\"selected\":\"none\""));
+
+        let status = handle_bridge_message("GRAM_STATUS", &tmp_cfg);
+        assert!(status.starts_with("GRAMSTATUS:"));
+
+        let _ = std::fs::remove_file(&tmp_cfg);
     }
 }

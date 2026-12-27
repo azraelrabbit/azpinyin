@@ -13,27 +13,35 @@ use windows::Win32::Foundation::{LPARAM, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Controls::EM_GETPASSWORDCHAR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, MapVirtualKeyW, ToUnicode, MAPVK_VK_TO_VSC, VK_CONTROL,
-    VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RCONTROL, VK_RSHIFT, VK_RWIN,
-    VK_SHIFT, VK_SPACE,
+    GetFocus, GetKeyState, GetKeyboardState, MapVirtualKeyW, ToUnicode, MAPVK_VK_TO_VSC,
+    VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_PERIOD, VK_RCONTROL, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::TextServices::{
     ITfCompartment, ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr,
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
     ITfContextComposition, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource,
-    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
-    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
+    ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfSource, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr,
+    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_EMPTYCONTEXT,
     GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONVERSIONMODE_NATIVE,
-    TF_CONVERSIONMODE_SYMBOL, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_CONTROL, TF_PRESERVEDKEY, TF_SELECTION,
-    TF_SELECTIONSTYLE,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONVERSIONMODE_FULLSHAPE,
+    TF_CONVERSIONMODE_NATIVE, TF_CONVERSIONMODE_SYMBOL, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_INVALID_COOKIE, TF_MOD_CONTROL, TF_PRESERVEDKEY,
+    TF_SELECTION, TF_SELECTIONSTYLE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetCaretPos, GetCursorPos, GetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCaretPos, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowLongW, SendMessageW,
+    ES_PASSWORD, GWL_STYLE,
+};
 use windows_core::{implement, IUnknownImpl, Interface, Ref, BOOL};
 
+use crate::langbar::{
+    fetch_daemon_status, notify_langbar_sinks, AzPinyinLangBarButton, LangBarShared,
+};
 use crate::pipe_client::PipeClient;
 use crate::{
     DLL_REF_COUNT, GUID_PRESERVEDKEY_CTRL_PERIOD, GUID_PRESERVEDKEY_CTRL_SPACE,
@@ -53,10 +61,14 @@ struct ServiceInner {
     last_punct_toggle: Option<Instant>,
     last_focus_change: Option<Instant>,
     composition: Rc<RefCell<Option<ITfComposition>>>,
+    langbar_item: Option<ITfLangBarItem>,
+    langbar_shared: Rc<RefCell<LangBarShared>>,
     pipe: PipeClient,
     app_id: String,
     /// Tracks solo Shift press (without eating VK_SHIFT in OnTestKeyDown) so Shift+Click/Shift+A never break.
     shift_tap_armed: Option<u16>,
+    /// Tracks last reported password/secure-input state to avoid redundant IPC calls.
+    last_secure_mode: bool,
 }
 
 #[implement(
@@ -88,9 +100,12 @@ impl AzPinyinTextService {
                 last_punct_toggle: None,
                 last_focus_change: None,
                 composition: Rc::new(RefCell::new(None)),
+                langbar_item: None,
+                langbar_shared: LangBarShared::new(),
                 pipe: PipeClient::new(),
                 app_id: current_process_basename(),
                 shift_tap_armed: None,
+                last_secure_mode: false,
             }),
         }
     }
@@ -191,17 +206,84 @@ impl AzPinyinTextService_Impl {
             }
         }
 
-        // Notify initial window focus immediately
+        // Register native Windows 11 Taskbar Input Mode button (`中`/`繁`/`英` next to `拼`)
+        if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
+            let shared = Rc::clone(&self.inner.borrow().langbar_shared);
+            let btn: ITfLangBarItemButton = AzPinyinLangBarButton::new(shared).into();
+            if let Ok(item) = btn.cast::<ITfLangBarItem>() {
+                if unsafe { lb_mgr.AddItem(&item) }.is_ok() {
+                    self.inner.borrow_mut().langbar_item = Some(item);
+                }
+            }
+        }
+
+        // Notify initial window focus immediately and sync taskbar mode indicator + im-select compartment
         let hwnd = unsafe { GetForegroundWindow() }.0 as u64;
-        {
+        let (sinks, conv_sync) = {
             let mut inner = self.inner.borrow_mut();
             inner.last_focus_change = Some(Instant::now());
             let _ = inner
                 .pipe
                 .send(&DaemonRequest::FocusChange { app_id, window_id: hwnd });
+            if let Some(st) = fetch_daemon_status(&mut inner.pipe) {
+                let target_conv = mode_status_to_conv_flags(st);
+                let sync_pair = if target_conv != inner.last_conv_value {
+                    inner.last_conv_value = target_conv;
+                    inner.conv_comp.clone().map(|c| (c, inner.client_id, target_conv))
+                } else {
+                    None
+                };
+                let mut lb = inner.langbar_shared.borrow_mut();
+                let _ = lb.update_status(st);
+                (lb.all_sinks(), sync_pair)
+            } else {
+                (Vec::new(), None)
+            }
+        };
+        if let Some((comp, cid, val)) = conv_sync {
+            self.write_conv_compartment(&comp, cid, val);
         }
+        notify_langbar_sinks(&sinks);
 
         Ok(())
+    }
+
+    fn write_conv_compartment(&self, comp: &ITfCompartment, client_id: u32, conv_val: u32) {
+        self.inner.borrow_mut().suppress_compartment_sync = true;
+        let v = VARIANT::from(conv_val as i32);
+        let _ = unsafe { comp.SetValue(client_id, &v) };
+        self.inner.borrow_mut().suppress_compartment_sync = false;
+    }
+
+    fn sync_langbar_status(&self) {
+        let (sinks, conv_sync) = {
+            let mut inner = self.inner.borrow_mut();
+            if let Some(st) = fetch_daemon_status(&mut inner.pipe) {
+                let target_conv = mode_status_to_conv_flags(st);
+                let sync_pair = if target_conv != inner.last_conv_value {
+                    inner.last_conv_value = target_conv;
+                    inner.conv_comp.clone().map(|c| (c, inner.client_id, target_conv))
+                } else {
+                    None
+                };
+                (inner.langbar_shared.borrow_mut().update_status(st), sync_pair)
+            } else {
+                (Vec::new(), None)
+            }
+        };
+        if let Some((comp, cid, val)) = conv_sync {
+            self.write_conv_compartment(&comp, cid, val);
+        }
+        notify_langbar_sinks(&sinks);
+    }
+
+    fn sync_secure_mode(&self, context: Option<&ITfContext>, force: bool) {
+        let is_secure = detect_secure_context(context);
+        let mut inner = self.inner.borrow_mut();
+        if force || inner.last_secure_mode != is_secure {
+            inner.last_secure_mode = is_secure;
+            let _ = inner.pipe.send(&DaemonRequest::SetSecureMode(is_secure));
+        }
     }
 }
 
@@ -217,7 +299,7 @@ impl ITfTextInputProcessor_Impl for AzPinyinTextService_Impl {
     }
 
     fn Deactivate(&self) -> windows_core::Result<()> {
-        let (tm_opt, client_id, cookie, oc_comp, oc_cookie, cv_comp, cv_cookie) = {
+        let (tm_opt, client_id, cookie, oc_comp, oc_cookie, cv_comp, cv_cookie, lb_item) = {
             let mut inner = self.inner.borrow_mut();
             let tm = inner.thread_mgr.take();
             let cid = inner.client_id;
@@ -226,11 +308,12 @@ impl ITfTextInputProcessor_Impl for AzPinyinTextService_Impl {
             let ock = inner.openclose_cookie;
             let cvc = inner.conv_comp.take();
             let cvk = inner.conv_cookie;
+            let lbi = inner.langbar_item.take();
             inner.thread_mgr_cookie = TF_INVALID_COOKIE;
             inner.openclose_cookie = TF_INVALID_COOKIE;
             inner.conv_cookie = TF_INVALID_COOKIE;
             *inner.composition.borrow_mut() = None;
-            (tm, cid, ck, occ, ock, cvc, cvk)
+            (tm, cid, ck, occ, ock, cvc, cvk, lbi)
         };
         if let Some(comp) = oc_comp {
             if oc_cookie != TF_INVALID_COOKIE {
@@ -247,6 +330,11 @@ impl ITfTextInputProcessor_Impl for AzPinyinTextService_Impl {
             }
         }
         if let Some(tm) = tm_opt {
+            if let Some(item) = lb_item {
+                if let Ok(lb_mgr) = tm.cast::<ITfLangBarItemMgr>() {
+                    let _ = unsafe { lb_mgr.RemoveItem(&item) };
+                }
+            }
             if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
                 let pk_space = TF_PRESERVEDKEY {
                     uVKey: VK_SPACE.0 as u32,
@@ -304,16 +392,23 @@ impl ITfThreadMgrEventSink_Impl for AzPinyinTextService_Impl {
             let _ = inner.pipe.send(&DaemonRequest::Blur);
             return Ok(());
         }
+        let top_ctx = pdimfocus
+            .as_ref()
+            .and_then(|dm| unsafe { dm.GetTop() }.ok());
         let hwnd = unsafe { GetForegroundWindow() }.0 as u64;
         let app_id = inner.app_id.clone();
         inner.last_focus_change = Some(Instant::now());
         let _ = inner
             .pipe
             .send(&DaemonRequest::FocusChange { app_id, window_id: hwnd });
+        drop(inner);
+        self.sync_secure_mode(top_ctx.as_ref(), true);
+        self.sync_langbar_status();
         Ok(())
     }
 
-    fn OnPushContext(&self, _pic: Ref<'_, ITfContext>) -> windows_core::Result<()> {
+    fn OnPushContext(&self, pic: Ref<'_, ITfContext>) -> windows_core::Result<()> {
+        self.sync_secure_mode(pic.as_ref(), false);
         Ok(())
     }
 
@@ -404,8 +499,12 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         let mods = current_modifiers();
         let ch = translate_vk_char(vkey, lparam);
         let client_id = self.inner.borrow().client_id;
+        let is_digit_punct = matches!(ch, Some('.' | ':' | ',' | '/'));
         let need_ctx = self.inner.borrow().composition.borrow().is_none()
-            && ((0x41..=0x5A).contains(&vkey) || vkey == 0x08);
+            && ((0x41..=0x5A).contains(&vkey) || vkey == 0x08 || is_digit_punct);
+        if self.inner.borrow().composition.borrow().is_none() {
+            self.sync_secure_mode(Some(context), false);
+        }
         let (caret, prev_ctx) = query_caret_and_context(context, client_id, need_ctx);
 
         let resp = {
@@ -443,6 +542,8 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
         {
             let comp_sink: ITfCompositionSink = self.to_interface();
             apply_text_update(self, context, client_id, comp_sink, preedit, commit_text);
+        } else if handled {
+            self.sync_langbar_status();
         }
         Ok(handled.into())
     }
@@ -494,6 +595,7 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
                 let comp_sink: ITfCompositionSink = self.to_interface();
                 apply_text_update(self, context, client_id, comp_sink, preedit, commit_text);
             }
+            self.sync_langbar_status();
             return Ok(true.into());
         }
         Ok(false.into())
@@ -555,6 +657,9 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
                     apply_text_update(self, context, client_id, comp_sink, preedit, commit_text);
                 }
             }
+            if handled {
+                self.sync_langbar_status();
+            }
             return Ok(handled.into());
         }
         Ok(false.into())
@@ -586,8 +691,12 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
             return Ok(());
         }
 
-        // Determine whether this compartment change corresponds to CN/EN toggle or punctuation toggle
-        let mut trigger: Option<(u16, Option<char>)> = None;
+        // Determine whether this compartment change corresponds to CN/EN, punctuation, or full-width toggle
+        enum CompTrigger {
+            Key(u16, Option<char>),
+            ToggleFullWidth,
+        }
+        let mut trigger: Option<CompTrigger> = None;
         let (tm_opt, client_id) = {
             let mut inner = self.inner.borrow_mut();
             if inner.suppress_compartment_sync {
@@ -610,7 +719,7 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
                     return Ok(());
                 }
                 inner.last_lang_toggle = Some(now);
-                trigger = Some((VK_SPACE.0, Some(' ')));
+                trigger = Some(CompTrigger::Key(VK_SPACE.0, Some(' ')));
             } else if is_conv {
                 let new_val = inner
                     .conv_comp
@@ -627,7 +736,7 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
                             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(180))
                         {
                             inner.last_lang_toggle = Some(now);
-                            trigger = Some((VK_SPACE.0, Some(' ')));
+                            trigger = Some(CompTrigger::Key(VK_SPACE.0, Some(' ')));
                         }
                     } else if (nv & TF_CONVERSIONMODE_SYMBOL) != (prev & TF_CONVERSIONMODE_SYMBOL)
                     {
@@ -636,8 +745,12 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
                             .is_some_and(|t| now.duration_since(t) < Duration::from_millis(180))
                         {
                             inner.last_punct_toggle = Some(now);
-                            trigger = Some((VK_OEM_PERIOD.0, Some('.')));
+                            trigger = Some(CompTrigger::Key(VK_OEM_PERIOD.0, Some('.')));
                         }
+                    } else if (nv & TF_CONVERSIONMODE_FULLSHAPE)
+                        != (prev & TF_CONVERSIONMODE_FULLSHAPE)
+                    {
+                        trigger = Some(CompTrigger::ToggleFullWidth);
                     }
                 }
             }
@@ -649,8 +762,17 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
             (inner.thread_mgr.clone(), inner.client_id)
         };
 
-        let Some((vkey, ch)) = trigger else {
+        let Some(action) = trigger else {
             return Ok(());
+        };
+
+        let (vkey, ch) = match action {
+            CompTrigger::ToggleFullWidth => {
+                let _ = self.inner.borrow_mut().pipe.send(&DaemonRequest::ToggleFullWidth);
+                self.sync_langbar_status();
+                return Ok(());
+            }
+            CompTrigger::Key(vk, c) => (vk, c),
         };
 
         // Locate focused context (if any) for caret rect & optional raw commit
@@ -687,6 +809,7 @@ impl ITfCompartmentEventSink_Impl for AzPinyinTextService_Impl {
                     apply_text_update(self, context, client_id, comp_sink, preedit, commit_text);
                 }
             }
+            self.sync_langbar_status();
         }
         Ok(())
     }
@@ -998,6 +1121,53 @@ fn translate_vk_char(vk: u16, lparam: LPARAM) -> Option<char> {
     } else {
         None
     }
+}
+
+fn mode_status_to_conv_flags(st: crate::langbar::ModeStatus) -> u32 {
+    let mut flags = 0u32;
+    if st.chinese {
+        flags |= TF_CONVERSIONMODE_NATIVE;
+    }
+    if st.chinese_punct {
+        flags |= TF_CONVERSIONMODE_SYMBOL;
+    }
+    if st.full_width {
+        flags |= TF_CONVERSIONMODE_FULLSHAPE;
+    }
+    flags
+}
+
+/// Detect whether the currently focused TSF context or Win32 edit control is a password / secure field.
+fn detect_secure_context(context: Option<&ITfContext>) -> bool {
+    if let Some(ctx) = context {
+        if let Ok(cm) = ctx.cast::<ITfCompartmentMgr>() {
+            if let Ok(comp) = unsafe { cm.GetCompartment(&GUID_COMPARTMENT_EMPTYCONTEXT) } {
+                if let Ok(v) = unsafe { comp.GetValue() } {
+                    if i32::try_from(&v).ok().is_some_and(|n| n != 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let focus_hwnd = unsafe { GetFocus() };
+    if !focus_hwnd.0.is_null() {
+        let mut cls_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(focus_hwnd, &mut cls_buf) } as usize;
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len]).to_ascii_lowercase();
+            if cls == "edit" || cls.contains("richedit") {
+                let style = unsafe { GetWindowLongW(focus_hwnd, GWL_STYLE) } as u32;
+                if (style & (ES_PASSWORD as u32)) != 0 {
+                    return true;
+                }
+                if unsafe { SendMessageW(focus_hwnd, EM_GETPASSWORDCHAR, Some(WPARAM(0)), Some(LPARAM(0))) }.0 != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn current_process_basename() -> String {

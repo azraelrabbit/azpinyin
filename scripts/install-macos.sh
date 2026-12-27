@@ -77,10 +77,45 @@ done
 
 echo "=== [4/7] 编译原生 Swift IMKit 输入法 (AzPinyin.app) ==="
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
+
+# 生成 macOS 原生 Retina 模板菜单栏图标 (AzPinyinMenuIcon.tiff: 18x18@1x + 36x36@2x，自动适配浅/深色菜单栏)
+if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
+  if command -v tiffutil >/dev/null 2>&1; then
+    tiffutil -cathidpicheck \
+      "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" \
+      "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" \
+      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+  else
+    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIcon.tiff"
+  fi
+fi
+
+# 生成标准 macOS HIG 多分辨率应用图标 (.icns，带 10% 画布边距圆角矩形)
+ICON_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_TMP_DIR"' EXIT
+ICNS_OUT="$ICON_TMP_DIR/AzPinyin.icns"
+if [[ -f "$ROOT_DIR/assets/icons/macos_app_icon_512.png" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  ICONSET_DIR="$ICON_TMP_DIR/AzPinyin.iconset"
+  mkdir -p "$ICONSET_DIR"
+  SRC_ICON="$ROOT_DIR/assets/icons/macos_app_icon_512.png"
+  sips -z 16 16     "$SRC_ICON" --out "$ICONSET_DIR/icon_16x16.png"      >/dev/null
+  sips -z 32 32     "$SRC_ICON" --out "$ICONSET_DIR/icon_16x16@2x.png"   >/dev/null
+  sips -z 32 32     "$SRC_ICON" --out "$ICONSET_DIR/icon_32x32.png"      >/dev/null
+  sips -z 64 64     "$SRC_ICON" --out "$ICONSET_DIR/icon_32x32@2x.png"   >/dev/null
+  sips -z 128 128   "$SRC_ICON" --out "$ICONSET_DIR/icon_128x128.png"    >/dev/null
+  sips -z 256 256   "$SRC_ICON" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256   "$SRC_ICON" --out "$ICONSET_DIR/icon_256x256.png"    >/dev/null
+  sips -z 512 512   "$SRC_ICON" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+  cp -f "$SRC_ICON" "$ICONSET_DIR/icon_512x512.png"
+  iconutil -c icns "$ICONSET_DIR" -o "$ICNS_OUT"
+  cp -f "$ICNS_OUT" "$APP_DIR/Contents/Resources/AzPinyin.icns"
+fi
+
 swiftc \
   -O \
+  -framework Carbon \
   -framework Cocoa \
   -framework InputMethodKit \
   "$ROOT_DIR/frontends/macos-imkit/Sources/AzPinyinController.swift" \
@@ -91,6 +126,9 @@ echo "=== [5/7] 编译原生 WKWebView 设置中心 (AzPinyinSettings.app) ==="
 mkdir -p "$SETTINGS_APP/Contents/MacOS" "$SETTINGS_APP/Contents/Resources"
 cp -f "$ROOT_DIR/frontends/macos-imkit/SettingsInfo.plist" "$SETTINGS_APP/Contents/Info.plist"
 cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
+if [[ -f "$ICNS_OUT" ]]; then
+  cp -f "$ICNS_OUT" "$SETTINGS_APP/Contents/Resources/AzPinyinSettings.icns"
+fi
 swiftc \
   -O \
   -framework Cocoa \

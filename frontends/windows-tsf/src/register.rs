@@ -102,13 +102,14 @@ pub fn register_server() -> windows_core::Result<()> {
         let profile_mgr: ITfInputProcessorProfileMgr =
             unsafe { CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)? };
         let desc_w: Vec<u16> = OsStr::new(DISPLAY_NAME).encode_wide().collect();
+        let icon_file_w: Vec<u16> = OsStr::new(&dll_path).encode_wide().collect();
         unsafe {
             profile_mgr.RegisterProfile(
                 &CLSID_AZPINYIN_TSF,
                 LANGID_ZH_CN,
                 &GUID_AZPINYIN_PROFILE,
                 &desc_w,
-                &[],
+                &icon_file_w,
                 0,
                 windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(),
                 0,

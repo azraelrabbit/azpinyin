@@ -5,8 +5,9 @@ use azpinyin_lm::{GramModel, Lexicon, UserDict};
 
 use crate::decoder::{decode_cached, Candidate, DecodeCache, DecoderConfig};
 use crate::keymap::{Action, KeyCode, KeyEvent, Keymap};
+use crate::opencc::{convert_to_traditional, TraditionalStyle};
 use crate::reranker::{NoopReranker, Reranker};
-use crate::state::{InputState, LanguageMode, StateManager};
+use crate::state::{to_full_width_char, to_full_width_str, InputState, LanguageMode, StateManager};
 use crate::vmode::{DateTimeInfo, VMode};
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,10 @@ pub struct Engine {
     pub page_size: usize,
     pub enable_self_learning: bool,
     pub enable_vmode: bool,
+    pub enable_emoji_suggestions: bool,
+    pub auto_halfwidth_punct_after_digit: bool,
+    pub secure_mode: bool,
+    pub traditional_style: TraditionalStyle,
     /// Direct custom phrases active in normal pinyin mode (e.g. `myemail` -> `user@example.com`).
     pub custom_phrases: HashMap<String, String>,
     pub now_override: Option<DateTimeInfo>,
@@ -56,6 +61,9 @@ pub struct Engine {
     page: usize,
     highlighted_in_page: usize,
     last_committed_word: Option<String>,
+    /// True when the immediately preceding idle character was an ASCII digit (`0..=9`),
+    /// enabling automatic half-width punctuation for `3.14`, `12:30`, `192.168.1.1`, `1/2`.
+    last_idle_was_digit: bool,
     /// True surrounding text read from the host app before the caret (via TSF/IMKit).
     external_context: Option<String>,
     /// Most recent learned commit `(text, pinyin, prev_ctx)` eligible for instant Backspace undo.
@@ -81,6 +89,10 @@ impl Engine {
             page_size: 5,
             enable_self_learning: true,
             enable_vmode: true,
+            enable_emoji_suggestions: true,
+            auto_halfwidth_punct_after_digit: true,
+            secure_mode: false,
+            traditional_style: TraditionalStyle::Standard,
             custom_phrases: HashMap::new(),
             now_override: None,
             raw_input: String::new(),
@@ -91,6 +103,7 @@ impl Engine {
             page: 0,
             highlighted_in_page: 0,
             last_committed_word: None,
+            last_idle_was_digit: false,
             external_context: None,
             last_learned_commit: None,
             decode_cache: DecodeCache::default(),
@@ -104,6 +117,12 @@ impl Engine {
         self.decode_cache.clear();
     }
 
+    /// Hot-swap the zero-copy mmap `.gram` language model and invalidate decode cache.
+    pub fn set_gram(&mut self, gram: Option<GramModel>) {
+        self.gram = gram;
+        self.decode_cache.clear();
+    }
+
     /// Supply real text preceding the caret (from TSF `GetSelection`/`ShiftStart` or IMKit).
     pub fn set_external_context(&mut self, text: &str) {
         let trimmed = text.trim();
@@ -114,6 +133,36 @@ impl Engine {
             let start = chars.len().saturating_sub(12);
             self.external_context = Some(chars[start..].iter().collect());
         }
+    }
+
+    /// Enable or disable secure/password-field privacy protection (disables self-learning & emoji).
+    pub fn set_secure_mode(&mut self, secure: bool) {
+        self.secure_mode = secure;
+        if secure {
+            self.last_learned_commit = None;
+        }
+    }
+
+    /// Track whether the user just passed through an idle ASCII digit (`0..=9`) so `.` `:` `,` `/`
+    /// immediately following a digit automatically stay half-width (`3.14`, `12:30`, `192.168.1.1`).
+    pub fn note_idle_passthrough_key(&mut self, ch: Option<char>) {
+        if self.is_composing() {
+            return;
+        }
+        self.last_idle_was_digit = ch.is_some_and(|c| c.is_ascii_digit());
+    }
+
+    fn should_keep_halfwidth_punct_after_digit(&self, c: char) -> bool {
+        if !self.auto_halfwidth_punct_after_digit || !matches!(c, '.' | ':' | ',' | '/') {
+            return false;
+        }
+        if self.last_idle_was_digit {
+            return true;
+        }
+        self.external_context
+            .as_deref()
+            .and_then(|s| s.chars().last())
+            .is_some_and(|ch| ch.is_ascii_digit())
     }
 
     /// Called when user presses Backspace immediately after committing a word (while idle).
@@ -137,7 +186,15 @@ impl Engine {
         if !event.pressed {
             return false;
         }
-        let chord = crate::keymap::KeyChord::new(event.modifiers, event.code);
+        let norm_code = if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta {
+            match event.code {
+                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                other => other,
+            }
+        } else {
+            event.code
+        };
+        let chord = crate::keymap::KeyChord::new(event.modifiers, norm_code);
         if self.keymap.global_bindings.contains_key(&chord) {
             return true;
         }
@@ -148,6 +205,24 @@ impl Engine {
             return false;
         }
         let st = self.state_mgr.current();
+        if st.full_width && !self.is_composing() {
+            if event.code == KeyCode::Space {
+                return true;
+            }
+            let fw_ch = match event.code {
+                KeyCode::Char(c) => Some(c),
+                KeyCode::Period => Some('.'),
+                KeyCode::Comma => Some(','),
+                KeyCode::Minus => Some('-'),
+                KeyCode::Equal => Some('='),
+                KeyCode::LeftBracket => Some('['),
+                KeyCode::RightBracket => Some(']'),
+                _ => None,
+            };
+            if fw_ch.and_then(to_full_width_char).is_some() {
+                return true;
+            }
+        }
         if st.language == LanguageMode::English {
             return false;
         }
@@ -179,6 +254,9 @@ impl Engine {
         if self.is_composing() {
             return true;
         }
+        if self.should_keep_halfwidth_punct_after_digit(c) {
+            return false;
+        }
         st.punctuation == crate::state::PunctuationMode::Chinese
             && matches!(
                 c,
@@ -190,6 +268,8 @@ impl Engine {
         self.clear_composition();
         self.external_context = None;
         self.last_learned_commit = None;
+        self.last_idle_was_digit = false;
+        self.secure_mode = false;
         self.decode_cache.clear();
         self.state_mgr.on_focus_change(app_id, window_id);
         self.snapshot()
@@ -207,14 +287,24 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
+        let st = self.state_mgr.current();
         let start = self.page * self.page_size;
         let end = (start + self.page_size).min(self.candidates.len());
-        let page_candidates = if start < self.candidates.len() {
+        let mut page_candidates = if start < self.candidates.len() {
             self.candidates[start..end].to_vec()
         } else {
             Vec::new()
         };
-        let mut full_preedit = self.locked_prefix_text.clone();
+        if st.traditional {
+            for c in &mut page_candidates {
+                c.text = convert_to_traditional(&c.text, self.traditional_style);
+            }
+        }
+        let mut full_preedit = if st.traditional && !self.locked_prefix_text.is_empty() {
+            convert_to_traditional(&self.locked_prefix_text, self.traditional_style)
+        } else {
+            self.locked_prefix_text.clone()
+        };
         if !self.preedit.is_empty() {
             if !full_preedit.is_empty() {
                 full_preedit.push(' ');
@@ -231,9 +321,22 @@ impl Engine {
             highlighted_in_page: self.highlighted_in_page,
             total_candidates: self.candidates.len(),
             page_candidates,
-            state: self.state_mgr.current(),
+            state: st,
             vmode_alpha_select: self.vmode_uses_alpha_select(),
         }
+    }
+
+    fn format_commit_text(&self, text: String) -> String {
+        let st = self.state_mgr.current();
+        let mut out = if st.traditional {
+            convert_to_traditional(&text, self.traditional_style)
+        } else {
+            text
+        };
+        if st.full_width {
+            out = to_full_width_str(&out);
+        }
+        out
     }
 
     /// Returns true when V-mode is editing a numeric/math/date expression (e.g. `v1234`, `v(1+2)*3`)
@@ -302,11 +405,41 @@ impl Engine {
             };
         }
 
-        // In English mode, pass all normal characters directly through
-        if self.state_mgr.current().language == LanguageMode::English {
+        // In English mode, pass normal characters through (or convert to full-width when full_width is enabled)
+        let cur_state = self.state_mgr.current();
+        if cur_state.language == LanguageMode::English {
+            if cur_state.full_width {
+                let raw_c = match event.code {
+                    KeyCode::Space => Some(' '),
+                    KeyCode::Char(c) => Some(c),
+                    KeyCode::Period => Some('.'),
+                    KeyCode::Comma => Some(','),
+                    KeyCode::Minus => Some('-'),
+                    KeyCode::Equal => Some('='),
+                    KeyCode::LeftBracket => Some('['),
+                    KeyCode::RightBracket => Some(']'),
+                    _ => None,
+                };
+                if let Some(fw) = raw_c.and_then(to_full_width_char) {
+                    return EngineOutput {
+                        handled: true,
+                        commit_text: Some(fw.to_string()),
+                        snapshot: self.snapshot(),
+                    };
+                }
+            }
             return EngineOutput {
                 handled: false,
                 commit_text: None,
+                snapshot: self.snapshot(),
+            };
+        }
+
+        // Idle Space in Chinese + Full-width mode outputs ideographic full-width space (U+3000)
+        if !self.is_composing() && cur_state.full_width && event.code == KeyCode::Space {
+            return EngineOutput {
+                handled: true,
+                commit_text: Some("\u{3000}".to_string()),
                 snapshot: self.snapshot(),
             };
         }
@@ -388,14 +521,32 @@ impl Engine {
                 };
             }
 
-            // Punctuation handling
+            // Punctuation / non-pinyin ASCII handling
             if !self.is_composing() {
+                if self.should_keep_halfwidth_punct_after_digit(c) {
+                    self.last_idle_was_digit = false;
+                    return EngineOutput {
+                        handled: false,
+                        commit_text: None,
+                        snapshot: self.snapshot(),
+                    };
+                }
+                self.last_idle_was_digit = c.is_ascii_digit();
                 if let Some(mapped) = self.state_mgr.map_punctuation(c) {
                     return EngineOutput {
                         handled: true,
                         commit_text: Some(mapped),
                         snapshot: self.snapshot(),
                     };
+                }
+                if cur_state.full_width {
+                    if let Some(fw) = to_full_width_char(c) {
+                        return EngineOutput {
+                            handled: true,
+                            commit_text: Some(fw.to_string()),
+                            snapshot: self.snapshot(),
+                        };
+                    }
                 }
                 return EngineOutput {
                     handled: false,
@@ -409,6 +560,8 @@ impl Engine {
                     .unwrap_or_else(|| self.take_raw_commit());
                 if let Some(mapped) = self.state_mgr.map_punctuation(c) {
                     committed.push_str(&mapped);
+                } else if cur_state.full_width {
+                    committed.push(to_full_width_char(c).unwrap_or(c));
                 } else {
                     committed.push(c);
                 }
@@ -473,6 +626,9 @@ impl Engine {
             }
             Action::ToggleFullWidth => {
                 self.state_mgr.toggle_full_width();
+            }
+            Action::ToggleTraditional => {
+                self.state_mgr.toggle_traditional();
             }
             Action::CommitSelected => {
                 if self.candidates.is_empty() {
@@ -601,8 +757,8 @@ impl Engine {
                 .as_deref()
                 .or(self.last_committed_word.as_deref())
                 .map(str::to_string);
-            // Learn committed phrase/sentence + contextual bigram into UserDict
-            if self.enable_self_learning && !full_py.is_empty() {
+            // Learn committed phrase/sentence + contextual bigram into UserDict (never in password/secure fields)
+            if self.enable_self_learning && !self.secure_mode && !full_py.is_empty() {
                 self.user_dict.record_commit(
                     &full_text,
                     &full_py,
@@ -614,12 +770,16 @@ impl Engine {
                 self.last_learned_commit = None;
             }
             self.last_committed_word = Some(full_text.clone());
+            self.last_idle_was_digit = full_text
+                .chars()
+                .last()
+                .is_some_and(|ch| ch.is_ascii_digit());
             self.external_context = None;
             self.clear_composition();
-            Some(full_text)
+            Some(self.format_commit_text(full_text))
         } else {
             // Partial selection: record chosen piece and keep decoding remainder
-            if self.enable_self_learning && !cand.pinyin.is_empty() {
+            if self.enable_self_learning && !self.secure_mode && !cand.pinyin.is_empty() {
                 self.user_dict.record_commit(
                     &cand.text,
                     &cand.pinyin,
@@ -639,15 +799,30 @@ impl Engine {
     fn commit_word_edge_char(&mut self, first: bool) -> Option<String> {
         let idx = self.current_candidate_index();
         let cand = self.candidates.get(idx)?.clone();
-        let chosen = if first {
-            cand.text.chars().next()?
+        let st = self.state_mgr.current();
+        let effective = if st.traditional {
+            convert_to_traditional(&cand.text, self.traditional_style)
         } else {
-            cand.text.chars().last()?
+            cand.text
         };
-        let mut out = std::mem::take(&mut self.locked_prefix_text);
+        let chosen = if first {
+            effective.chars().next()?
+        } else {
+            effective.chars().last()?
+        };
+        let prefix = std::mem::take(&mut self.locked_prefix_text);
+        let mut out = if st.traditional && !prefix.is_empty() {
+            convert_to_traditional(&prefix, self.traditional_style)
+        } else {
+            prefix
+        };
         out.push(chosen);
         self.clear_composition();
-        Some(out)
+        Some(if st.full_width {
+            to_full_width_str(&out)
+        } else {
+            out
+        })
     }
 
     fn recompute(&mut self) {
@@ -694,6 +869,30 @@ impl Engine {
                 item.consumed_bytes = self.raw_input.len();
                 if !cands.iter().any(|c| c.text == item.text) {
                     cands.insert((insert_at + offset).min(cands.len()), item);
+                }
+            }
+        }
+
+        // Non-intrusive companion Emoji & technical symbols (slots 4-5 only; never displaces Top-3 Chinese words)
+        if self.enable_emoji_suggestions && !self.secure_mode && self.locked_prefix_text.is_empty() {
+            let extras = crate::emoji::lookup_companion(&lower_raw);
+            if !extras.is_empty() {
+                let base_slot = cands.len().min(3);
+                for (offset, &(glyph, tag)) in extras.iter().enumerate() {
+                    if !cands.iter().any(|c| c.text == glyph) {
+                        cands.insert(
+                            (base_slot + offset).min(cands.len()),
+                            Candidate {
+                                text: glyph.to_string(),
+                                pinyin: String::new(),
+                                consumed_bytes: self.raw_input.len(),
+                                score: -12.0 - offset as f32,
+                                is_full_match: true,
+                                is_english: false,
+                                comment: Some(tag.to_string()),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1020,6 +1219,109 @@ mod tests {
         assert!(!engine.user_dict.lookup("shu'ru'fa").is_empty());
 
         assert!(engine.on_idle_backspace());
+        assert!(engine.user_dict.lookup("shu'ru'fa").is_empty());
+    }
+
+    #[test]
+    fn traditional_toggle_and_full_width_conversion_work() {
+        let mut engine = Engine::new(build_seed_lexicon(), UserDict::new());
+        engine.on_focus_change("notepad.exe", 15);
+
+        // Ctrl+Shift+F toggles Traditional mode (case-insensitive char matching)
+        let toggle_ev = KeyEvent {
+            code: KeyCode::Char('F'),
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: false,
+                meta: false,
+            },
+            pressed: true,
+        };
+        assert!(engine.would_handle_key(toggle_ev));
+        let toggled = engine.process_key(toggle_ev);
+        assert!(toggled.handled);
+        assert!(toggled.snapshot.state.traditional);
+
+        // Candidate snapshot and committed text are converted to Traditional
+        let snap = engine.type_ascii("shurufa");
+        assert_eq!(snap.page_candidates[0].text, "輸入法");
+        let committed = engine.process_key(KeyEvent {
+            code: KeyCode::Space,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        });
+        assert_eq!(committed.commit_text.as_deref(), Some("輸入法"));
+        // UserDict keeps normalized Simplified entry so S/T learning stays unified
+        assert!(engine
+            .user_dict
+            .lookup("shu'ru'fa")
+            .iter()
+            .any(|e| e.text == "输入法"));
+
+        // Full-width conversion in English mode & Chinese idle mode
+        engine.state_mgr.toggle_full_width();
+        engine.state_mgr.toggle_language(); // -> English + full_width
+        let a_ev = KeyEvent {
+            code: KeyCode::Char('A'),
+            modifiers: Modifiers::SHIFT,
+            pressed: true,
+        };
+        assert!(engine.would_handle_key(a_ev));
+        let a_out = engine.process_key(a_ev);
+        assert_eq!(a_out.commit_text.as_deref(), Some("Ａ"));
+        let sp_out = engine.process_key(KeyEvent {
+            code: KeyCode::Space,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        });
+        assert_eq!(sp_out.commit_text.as_deref(), Some("\u{3000}"));
+    }
+
+    #[test]
+    fn auto_halfwidth_punct_after_digit_and_secure_mode_and_emoji_bypass() {
+        let mut engine = Engine::new(build_seed_lexicon(), UserDict::new());
+        engine.on_focus_change("notepad.exe", 16);
+        engine.state_mgr.toggle_punctuation();
+        assert_eq!(engine.state_mgr.current().punctuation, crate::state::PunctuationMode::Chinese);
+
+        // Normal '.' -> Chinese '。'
+        let dot_cn = engine.process_key(KeyEvent {
+            code: KeyCode::Period,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        });
+        assert_eq!(dot_cn.commit_text.as_deref(), Some("。"));
+
+        // After digit '3', '.' stays half-width (pass-through) for `3.14`
+        engine.note_idle_passthrough_key(Some('3'));
+        let dot_ev = KeyEvent {
+            code: KeyCode::Period,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        };
+        assert!(!engine.would_handle_key(dot_ev));
+        let dot_after_num = engine.process_key(dot_ev);
+        assert!(!dot_after_num.handled);
+        assert_eq!(dot_after_num.commit_text, None);
+
+        // Companion emoji does not displace Top-1..3 Chinese words, and is suppressed in secure mode
+        let snap_emoji = engine.type_ascii("duigou");
+        assert!(snap_emoji.page_candidates.iter().any(|c| c.text == "✅"));
+        engine.clear_composition();
+
+        // Secure mode suppresses self-learning & emoji suggestions
+        engine.set_secure_mode(true);
+        let snap_sec = engine.type_ascii("duigou");
+        assert!(!snap_sec.page_candidates.iter().any(|c| c.text == "✅"));
+        engine.clear_composition();
+
+        engine.type_ascii("shurufa");
+        let _ = engine.process_key(KeyEvent {
+            code: KeyCode::Space,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        });
         assert!(engine.user_dict.lookup("shu'ru'fa").is_empty());
     }
 }

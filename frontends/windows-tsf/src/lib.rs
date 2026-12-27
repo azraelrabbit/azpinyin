@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+mod langbar;
 mod pipe_client;
 mod register;
 mod text_service;

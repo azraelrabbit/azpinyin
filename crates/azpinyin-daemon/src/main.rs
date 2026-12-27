@@ -4,7 +4,7 @@
 mod tray;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +35,7 @@ enum UiCommand {
     Hide,
     SetTheme(Theme),
     HotkeyToggleLanguage,
+    OpenSettings,
 }
 
 /// Lock-free flags shared with the Windows low-level keyboard hook (WH_KEYBOARD_LL) so Ctrl+Space
@@ -47,6 +48,8 @@ struct DaemonState {
     engine: Engine,
     config_path: PathBuf,
     user_dict_path: PathBuf,
+    cli_gram_arg: Option<PathBuf>,
+    active_gram_sig: Option<(PathBuf, u64, u128)>,
     current_theme: Theme,
     pending_toast: Option<PopupModel>,
     last_caret: CaretRect,
@@ -90,6 +93,10 @@ impl DaemonState {
                 self.engine.set_external_context(&ctx);
                 DaemonResponse::Ack
             }
+            DaemonRequest::SetSecureMode(sec) => {
+                self.engine.set_secure_mode(sec);
+                DaemonResponse::Ack
+            }
             DaemonRequest::GetPopup => {
                 if self.engine.is_composing() {
                     self.pending_toast = None;
@@ -103,6 +110,15 @@ impl DaemonState {
                 }
             }
             DaemonRequest::GetTheme => DaemonResponse::Theme(theme_to_model(&self.current_theme)),
+            DaemonRequest::GetStatus => {
+                let st = self.engine.state_mgr.current();
+                DaemonResponse::Status {
+                    chinese: st.language == LanguageMode::Chinese,
+                    chinese_punct: st.punctuation == PunctuationMode::Chinese,
+                    traditional: st.traditional,
+                    full_width: st.full_width,
+                }
+            }
             DaemonRequest::SetThemePreset(preset_id) => {
                 let mut cfg = AppConfig::load_or_default(&self.config_path);
                 cfg.theme_preset = preset_id;
@@ -147,6 +163,38 @@ impl DaemonState {
                     .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
                 DaemonResponse::Ack
             }
+            DaemonRequest::ToggleTraditional => {
+                self.engine.state_mgr.toggle_traditional();
+                let snap = self.engine.snapshot();
+                println!(
+                    "[daemon] toggle trad -> traditional={}",
+                    snap.state.traditional
+                );
+                let status = mode_toast_popup(&snap, self.last_caret);
+                self.pending_toast = Some(status.clone());
+                let _ = self
+                    .ui_tx
+                    .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::ToggleFullWidth => {
+                self.engine.state_mgr.toggle_full_width();
+                let snap = self.engine.snapshot();
+                println!(
+                    "[daemon] toggle fullwidth -> full_width={}",
+                    snap.state.full_width
+                );
+                let status = mode_toast_popup(&snap, self.last_caret);
+                self.pending_toast = Some(status.clone());
+                let _ = self
+                    .ui_tx
+                    .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                DaemonResponse::Ack
+            }
+            DaemonRequest::OpenSettings => {
+                let _ = self.ui_tx.send(UiCommand::OpenSettings);
+                DaemonResponse::Ack
+            }
             DaemonRequest::ReloadConfig => {
                 let cfg = AppConfig::load_or_default(&self.config_path);
                 cfg.apply_to_engine(&mut self.engine);
@@ -158,6 +206,41 @@ impl DaemonState {
                 } else {
                     self.engine.user_dict = UserDict::new();
                 }
+
+                // Hot-swap `.gram` model if selection or underlying file changed (zero-copy mmap, < 1 ms)
+                let next_gram = resolve_gram_model_path(
+                    self.cli_gram_arg.as_deref(),
+                    &cfg.gram_model,
+                    &self.config_path,
+                );
+                let next_sig = next_gram.as_deref().and_then(file_signature);
+                if next_sig != self.active_gram_sig {
+                    // Release old mmap handle first so Windows can safely overwrite/delete replaced models
+                    self.engine.set_gram(None);
+                    if let Some(p) = next_gram {
+                        let tg = Instant::now();
+                        match GramModel::load(&p) {
+                            Ok(g) => {
+                                println!(
+                                    "[daemon] Switched gram -> {} ({} DA units) in {:.1} ms",
+                                    p.display(),
+                                    g.unit_count(),
+                                    tg.elapsed().as_secs_f64() * 1000.0
+                                );
+                                self.engine.set_gram(Some(g));
+                                self.active_gram_sig = next_sig;
+                            }
+                            Err(e) => {
+                                eprintln!("[daemon] Failed to load {}: {e}", p.display());
+                                self.active_gram_sig = None;
+                            }
+                        }
+                    } else {
+                        println!("[daemon] Gram model disabled / unloaded");
+                        self.active_gram_sig = None;
+                    }
+                }
+
                 let theme = cfg.resolved_theme();
                 self.current_theme = theme.clone();
                 let _ = self.ui_tx.send(UiCommand::SetTheme(theme));
@@ -174,9 +257,22 @@ impl DaemonState {
                     let _ = self.engine.on_idle_backspace();
                 }
                 let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
+                    if pressed && !self.engine.is_composing() {
+                        self.engine.note_idle_passthrough_key(ch);
+                    }
                     return DaemonResponse::TestResult { eat: false };
                 };
                 let eat = self.engine.would_handle_key(ev);
+                if pressed && !eat && !self.engine.is_composing() {
+                    let eff_ch = ch.or_else(|| {
+                        if mods == 0 && (0x30..=0x39).contains(&vkey) {
+                            Some((vkey as u8) as char)
+                        } else {
+                            None
+                        }
+                    });
+                    self.engine.note_idle_passthrough_key(eff_ch);
+                }
                 DaemonResponse::TestResult { eat }
             }
             DaemonRequest::KeyEvent {
@@ -249,6 +345,16 @@ impl DaemonState {
 
                 let prev_state = self.engine.state_mgr.current();
                 let out = self.engine.process_key(ev);
+                if pressed && !out.handled && !self.engine.is_composing() {
+                    let eff_ch = ch.or_else(|| {
+                        if mods == 0 && (0x30..=0x39).contains(&vkey) {
+                            Some((vkey as u8) as char)
+                        } else {
+                            None
+                        }
+                    });
+                    self.engine.note_idle_passthrough_key(eff_ch);
+                }
                 if out.commit_text.is_some() {
                     self.commits_since_save += 1;
                     if self.commits_since_save >= 5 {
@@ -311,27 +417,46 @@ fn theme_to_model(t: &Theme) -> ThemeModel {
     }
 }
 
-fn mode_toast_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
+fn state_badges(snap: &UiSnapshot) -> (String, String) {
     let lang = match snap.state.language {
+        LanguageMode::Chinese if snap.state.traditional => "繁",
         LanguageMode::Chinese => "中",
         LanguageMode::English => "英",
     };
-    let punct = match snap.state.punctuation {
-        PunctuationMode::English => "En",
-        PunctuationMode::Chinese => "中标",
+    let punct = match (snap.state.punctuation, snap.state.full_width) {
+        (PunctuationMode::Chinese, true) => "中标·全",
+        (PunctuationMode::Chinese, false) => "中标",
+        (PunctuationMode::English, true) => "En·全",
+        (PunctuationMode::English, false) => "En",
     };
-    let label = match snap.state.language {
-        LanguageMode::Chinese => match snap.state.punctuation {
-            PunctuationMode::English => "中文 · 英文标点",
-            PunctuationMode::Chinese => "中文 · 中文标点",
-        },
-        LanguageMode::English => "English",
+    (lang.to_string(), punct.to_string())
+}
+
+fn mode_toast_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
+    let (lang, punct) = state_badges(snap);
+    let mut label = match snap.state.language {
+        LanguageMode::Chinese => {
+            let script = if snap.state.traditional {
+                "繁体中文"
+            } else {
+                "简体中文"
+            };
+            let p = match snap.state.punctuation {
+                PunctuationMode::English => "英文标点",
+                PunctuationMode::Chinese => "中文标点",
+            };
+            format!("{script} · {p}")
+        }
+        LanguageMode::English => "English".to_string(),
     };
+    if snap.state.full_width {
+        label.push_str(" · 全角");
+    }
     PopupModel {
         visible: true,
-        preedit: label.to_string(),
-        language_badge: lang.to_string(),
-        punct_badge: punct.to_string(),
+        preedit: label,
+        language_badge: lang,
+        punct_badge: punct,
         candidates: Vec::new(),
         highlighted: 0,
         page: 0,
@@ -342,14 +467,7 @@ fn mode_toast_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
 }
 
 fn snapshot_to_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
-    let lang = match snap.state.language {
-        LanguageMode::Chinese => "中",
-        LanguageMode::English => "英",
-    };
-    let punct = match snap.state.punctuation {
-        PunctuationMode::English => "En",
-        PunctuationMode::Chinese => "中标",
-    };
+    let (lang, punct) = state_badges(snap);
     let candidates = snap
         .page_candidates
         .iter()
@@ -373,8 +491,8 @@ fn snapshot_to_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
     PopupModel {
         visible: snap.is_composing,
         preedit: snap.preedit.clone(),
-        language_badge: lang.to_string(),
-        punct_badge: punct.to_string(),
+        language_badge: lang,
+        punct_badge: punct,
         candidates,
         highlighted: snap.highlighted_in_page,
         page: snap.page,
@@ -418,7 +536,19 @@ fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> 
         0xDB if !modifiers.shift => KeyCode::LeftBracket,
         0xDD if !modifiers.shift => KeyCode::RightBracket,
         _ => {
-            if let Some(c) = ch {
+            // When Ctrl/Alt/Meta is held, Windows `ToUnicode` often produces ASCII control bytes (< 0x20),
+            // e.g. Ctrl+Shift+F -> 0x06. Prefer VK ASCII mapping (lowercased) so global shortcuts match reliably!
+            if modifiers.ctrl || modifiers.alt || modifiers.meta {
+                if (0x41..=0x5A).contains(&vkey) {
+                    KeyCode::Char(((vkey as u8) as char).to_ascii_lowercase())
+                } else if (0x30..=0x39).contains(&vkey) {
+                    KeyCode::Char((vkey as u8) as char)
+                } else if let Some(c) = ch.filter(|c| !c.is_ascii_control()) {
+                    KeyCode::Char(c.to_ascii_lowercase())
+                } else {
+                    return None;
+                }
+            } else if let Some(c) = ch {
                 KeyCode::Char(c)
             } else if (0x41..=0x5A).contains(&vkey) {
                 let c = (vkey as u8) as char;
@@ -522,6 +652,96 @@ fn is_installed_under_program_files() -> bool {
     };
     let lower = exe.to_string_lossy().to_ascii_lowercase();
     lower.contains("\\program files\\") || lower.contains("\\program files (x86)\\")
+}
+
+fn file_signature(path: &Path) -> Option<(PathBuf, u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), meta.len(), mtime))
+}
+
+fn candidate_gram_dirs(config_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // 1. User-writable models directory next to config.toml (%APPDATA%\azpinyin\models or ~/Library/Application Support/azpinyin/models)
+    if let Some(parent) = config_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dirs.push(parent.join("models"));
+            dirs.push(parent.join("raw"));
+        }
+    }
+    // 2. Installed / workspace bundled `data/raw`
+    let bundled = resolve_data_file(None, "data/raw");
+    if !dirs.contains(&bundled) {
+        dirs.push(bundled);
+    }
+    if let Some(app_sup) = macos_app_support_dir() {
+        let m = app_sup.join("models");
+        if !dirs.contains(&m) {
+            dirs.push(m);
+        }
+        let r = app_sup.join("data").join("raw");
+        if !dirs.contains(&r) {
+            dirs.push(r);
+        }
+    }
+    dirs
+}
+
+fn resolve_gram_model_path(
+    cli_opt: Option<&Path>,
+    setting: &str,
+    config_path: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = cli_opt {
+        return p.exists().then(|| p.to_path_buf());
+    }
+    let trimmed = setting.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+
+    let dirs = candidate_gram_dirs(config_path);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        for preferred in ["wanxiang-lts-zh-hans.gram", "zh-hans-t-essay-bgw.gram"] {
+            for dir in &dirs {
+                let cand = dir.join(preferred);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        for dir in &dirs {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                let mut grams: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "gram"))
+                    .collect();
+                grams.sort();
+                if let Some(first) = grams.into_iter().next() {
+                    return Some(first);
+                }
+            }
+        }
+        return None;
+    }
+
+    let direct = PathBuf::from(trimmed);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct);
+    }
+    for dir in &dirs {
+        let cand = dir.join(trimmed);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn resolve_user_file(cli_opt: Option<PathBuf>, filename: &str) -> PathBuf {
@@ -645,19 +865,10 @@ fn main() {
     }
 
     let dict_path = resolve_data_file(dict_arg, "data/azpinyin.azdict");
-    let gram_path = if let Some(p) = gram_arg {
-        p
-    } else {
-        // Automatically prefer Wanxiang enhanced .gram (zero-copy mmap, ~1 MB private RAM) if present
-        let wanxiang = resolve_data_file(None, "data/raw/wanxiang-lts-zh-hans.gram");
-        if wanxiang.exists() {
-            wanxiang
-        } else {
-            resolve_data_file(None, "data/raw/zh-hans-t-essay-bgw.gram")
-        }
-    };
     let config_path = resolve_user_file(config_arg, "config.toml");
     let user_dict_path = resolve_user_file(user_dict_arg, "user_dict.tsv");
+    let cfg = AppConfig::load_or_default(&config_path);
+    let gram_path = resolve_gram_model_path(gram_arg.as_deref(), &cfg.gram_model, &config_path);
 
     let t0 = Instant::now();
     let lex = if dict_path.exists() {
@@ -681,20 +892,22 @@ fn main() {
         build_seed_lexicon()
     };
 
-    let gram = if gram_path.exists() {
+    let mut active_gram_sig = None;
+    let gram = if let Some(ref gp) = gram_path {
         let tg = Instant::now();
-        match GramModel::load(&gram_path) {
+        match GramModel::load(gp) {
             Ok(g) => {
                 println!(
                     "[daemon] Loaded {} ({} DA units) in {:.1} ms",
-                    gram_path.display(),
+                    gp.display(),
                     g.unit_count(),
                     tg.elapsed().as_secs_f64() * 1000.0
                 );
+                active_gram_sig = file_signature(gp);
                 Some(g)
             }
             Err(e) => {
-                eprintln!("[daemon] Failed to load {}: {e}", gram_path.display());
+                eprintln!("[daemon] Failed to load {}: {e}", gp.display());
                 None
             }
         }
@@ -708,13 +921,13 @@ fn main() {
         UserDict::new()
     };
 
-    let cfg = AppConfig::load_or_default(&config_path);
     println!(
-        "[daemon] Config: {} (default={:?}, punct={:?}, scope={:?})",
+        "[daemon] Config: {} (default={:?}, punct={:?}, scope={:?}, gram={})",
         config_path.display(),
         cfg.default_language,
         cfg.default_punctuation,
-        cfg.state_scope
+        cfg.state_scope,
+        cfg.gram_model
     );
     let initial_theme = cfg.resolved_theme();
     let mut engine = Engine::with_gram(lex, gram, user_dict);
@@ -727,6 +940,8 @@ fn main() {
         engine,
         config_path,
         user_dict_path,
+        cli_gram_arg: gram_arg,
+        active_gram_sig,
         current_theme: initial_theme.clone(),
         pending_toast: None,
         last_caret: CaretRect::default(),
@@ -807,15 +1022,30 @@ fn run_windows_ui_loop(
     state: Arc<Mutex<DaemonState>>,
 ) {
     use azpinyin_ui_win::PopupAction;
-    use tray::{SystemTray, TrayAction};
+    use tray::{SystemTray, TrayAction, TrayStatus};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     };
 
+    let snapshot_tray_status = |st: &Arc<Mutex<DaemonState>>| -> TrayStatus {
+        st.lock()
+            .map(|g| {
+                let s = g.engine.state_mgr.current();
+                TrayStatus {
+                    chinese: s.language == LanguageMode::Chinese,
+                    chinese_punct: s.punctuation == PunctuationMode::Chinese,
+                    traditional: s.traditional,
+                    full_width: s.full_width,
+                    theme_preset: g.current_theme.id.clone(),
+                }
+            })
+            .unwrap_or_default()
+    };
+
     let mut popup = azpinyin_ui_win::CandidatePopup::new(initial_theme)
         .expect("failed to create Direct2D candidate popup");
-    let mut tray_icon = SystemTray::new().ok();
+    let mut tray_icon = SystemTray::new(snapshot_tray_status(&state)).ok();
 
     let _ = HOOK_TX.set(Mutex::new(Some(hook_ui_tx)));
     let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ctrl_space_ll_hook), None, 0) }.ok();
@@ -844,6 +1074,9 @@ fn run_windows_ui_loop(
                 }
                 UiCommand::SetTheme(theme) => {
                     let _ = popup.set_theme(theme);
+                }
+                UiCommand::OpenSettings => {
+                    spawn_native_settings(&state);
                 }
                 UiCommand::HotkeyToggleLanguage => {
                     if let Ok(mut guard) = state.lock() {
@@ -902,9 +1135,36 @@ fn run_windows_ui_loop(
         }
 
         if let Some(t) = tray_icon.as_mut() {
+            t.update_status(snapshot_tray_status(&state));
             for act in t.drain_actions() {
                 match act {
                     TrayAction::OpenSettings => spawn_native_settings(&state),
+                    TrayAction::ToggleLanguage
+                    | TrayAction::ToggleTraditional
+                    | TrayAction::TogglePunctuation
+                    | TrayAction::ToggleFullWidth => {
+                        let req = match act {
+                            TrayAction::ToggleLanguage => DaemonRequest::ToggleLanguage,
+                            TrayAction::ToggleTraditional => DaemonRequest::ToggleTraditional,
+                            TrayAction::TogglePunctuation => DaemonRequest::TogglePunctuation,
+                            TrayAction::ToggleFullWidth => DaemonRequest::ToggleFullWidth,
+                            _ => unreachable!(),
+                        };
+                        if let Ok(mut guard) = state.lock() {
+                            if guard.last_caret.x == 0 && guard.last_caret.y == 0 {
+                                let mut pt = POINT::default();
+                                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                                    guard.last_caret = CaretRect {
+                                        x: pt.x,
+                                        y: pt.y,
+                                        width: 2,
+                                        height: 22,
+                                    };
+                                }
+                            }
+                            let _ = guard.handle_request(req);
+                        }
+                    }
                     TrayAction::SetThemePreset(preset_id) => {
                         if let Ok(mut guard) = state.lock() {
                             let _ = guard.handle_request(DaemonRequest::SetThemePreset(
@@ -1234,6 +1494,8 @@ mod tests {
             engine,
             config_path: PathBuf::from("nonexistent.toml"),
             user_dict_path: std::env::temp_dir().join("azpinyin_daemon_test_ud.tsv"),
+            cli_gram_arg: None,
+            active_gram_sig: None,
             current_theme: Theme::fluent_dark(),
             pending_toast: None,
             last_caret: CaretRect {

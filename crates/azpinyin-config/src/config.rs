@@ -5,7 +5,7 @@ use std::path::Path;
 
 use azpinyin_core::{
     Action, DecoderConfig, Engine, FuzzyConfig, InputState, KeyCode, Keymap, LanguageMode,
-    PunctuationMode, StateScope,
+    PunctuationMode, StateScope, TraditionalStyle,
 };
 
 use crate::theme::{CandidateLayout, ColorRgba, Theme};
@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub state_scope: StateScope,
     pub default_language: LanguageMode,
     pub default_punctuation: PunctuationMode,
+    pub default_traditional: bool,
+    pub traditional_style: TraditionalStyle,
     pub page_size: usize,
 
     // --- Decoder, Pinyin & Learning ---
@@ -27,10 +29,15 @@ pub struct AppConfig {
     pub enable_dynamic_rank: bool,
     pub enable_self_learning: bool,
     pub enable_vmode: bool,
+    pub enable_emoji_suggestions: bool,
+    pub auto_halfwidth_punct_after_digit: bool,
+    /// Selected `.gram` language model: `"auto"` (prefer Wanxiang), `"none"` (off), filename, or absolute path.
+    pub gram_model: String,
     pub fuzzy: FuzzyConfig,
 
     // --- Keybindings & Navigation (Microsoft Pinyin parity + customization) ---
     pub key_toggle_punctuation: String,
+    pub key_toggle_traditional: String,
     pub toggle_lang_ctrl_space: bool,
     pub toggle_lang_shift: bool,
     pub toggle_lang_ctrl: bool,
@@ -96,6 +103,8 @@ impl Default for AppConfig {
             state_scope: StateScope::PerWindow,
             default_language: LanguageMode::Chinese,
             default_punctuation: PunctuationMode::English,
+            default_traditional: false,
+            traditional_style: TraditionalStyle::Standard,
             page_size: 5,
             enable_jianpin: true,
             enable_mixed_english: true,
@@ -104,8 +113,12 @@ impl Default for AppConfig {
             enable_dynamic_rank: true,
             enable_self_learning: true,
             enable_vmode: true,
+            enable_emoji_suggestions: true,
+            auto_halfwidth_punct_after_digit: true,
+            gram_model: "auto".to_string(),
             fuzzy: FuzzyConfig::none(),
             key_toggle_punctuation: "Ctrl+.".to_string(),
+            key_toggle_traditional: "Ctrl+Shift+F".to_string(),
             toggle_lang_ctrl_space: true,
             toggle_lang_shift: cfg!(target_os = "macos"),
             toggle_lang_ctrl: false,
@@ -168,6 +181,9 @@ impl AppConfig {
         engine.page_size = self.page_size.clamp(3, 9);
         engine.enable_self_learning = self.enable_self_learning;
         engine.enable_vmode = self.enable_vmode;
+        engine.enable_emoji_suggestions = self.enable_emoji_suggestions;
+        engine.auto_halfwidth_punct_after_digit = self.auto_halfwidth_punct_after_digit;
+        engine.traditional_style = self.traditional_style;
         engine.decoder_cfg = DecoderConfig {
             fuzzy: self.fuzzy.clone(),
             enable_jianpin: self.enable_jianpin,
@@ -182,6 +198,7 @@ impl AppConfig {
             language: self.default_language,
             punctuation: self.default_punctuation,
             full_width: false,
+            traditional: self.default_traditional,
         };
         engine.state_mgr.app_rules.clear();
         for (app, mode) in &self.app_rules {
@@ -196,6 +213,7 @@ impl AppConfig {
                     language: lang,
                     punctuation: self.default_punctuation,
                     full_width: false,
+                    traditional: self.default_traditional,
                 },
             );
         }
@@ -205,6 +223,9 @@ impl AppConfig {
         km.global_bindings.clear();
         if !self.key_toggle_punctuation.trim().is_empty() {
             km.bind_global(&self.key_toggle_punctuation, Action::TogglePunctuation);
+        }
+        if !self.key_toggle_traditional.trim().is_empty() {
+            km.bind_global(&self.key_toggle_traditional, Action::ToggleTraditional);
         }
         if self.toggle_lang_ctrl_space {
             km.bind_global("Ctrl+Space", Action::ToggleLanguage);
@@ -302,6 +323,11 @@ impl AppConfig {
         s.push_str(&format!("state_scope = \"{scope}\"\n"));
         s.push_str(&format!("default_language = \"{lang}\"\n"));
         s.push_str(&format!("default_punctuation = \"{punct}\"\n"));
+        s.push_str(&format!("default_traditional = {}\n", self.default_traditional));
+        s.push_str(&format!(
+            "traditional_style = \"{}\"\n",
+            self.traditional_style.as_str()
+        ));
         s.push_str(&format!("page_size = {}\n\n", self.page_size));
 
         s.push_str("[pinyin]\n");
@@ -311,7 +337,10 @@ impl AppConfig {
         s.push_str(&format!("auto_space_cn_en = {}\n", self.auto_space_cn_en));
         s.push_str(&format!("enable_dynamic_rank = {}\n", self.enable_dynamic_rank));
         s.push_str(&format!("enable_self_learning = {}\n", self.enable_self_learning));
-        s.push_str(&format!("enable_vmode = {}\n\n", self.enable_vmode));
+        s.push_str(&format!("enable_vmode = {}\n", self.enable_vmode));
+        s.push_str(&format!("enable_emoji_suggestions = {}\n", self.enable_emoji_suggestions));
+        s.push_str(&format!("auto_halfwidth_punct_after_digit = {}\n", self.auto_halfwidth_punct_after_digit));
+        s.push_str(&format!("gram_model = \"{}\"\n\n", esc(&self.gram_model)));
 
         s.push_str("[fuzzy]\n");
         s.push_str(&format!("z_zh = {}\n", self.fuzzy.z_zh));
@@ -328,6 +357,7 @@ impl AppConfig {
 
         s.push_str("[keymap]\n");
         s.push_str(&format!("toggle_punctuation = \"{}\"\n", esc(&self.key_toggle_punctuation)));
+        s.push_str(&format!("toggle_traditional = \"{}\"\n", esc(&self.key_toggle_traditional)));
         s.push_str(&format!("toggle_lang_ctrl_space = {}\n", self.toggle_lang_ctrl_space));
         s.push_str(&format!("toggle_lang_shift = {}\n", self.toggle_lang_shift));
         s.push_str(&format!("toggle_lang_ctrl = {}\n", self.toggle_lang_ctrl));
@@ -432,6 +462,12 @@ impl AppConfig {
                             PunctuationMode::English
                         };
                     }
+                    "default_traditional" => {
+                        cfg.default_traditional = parse_bool(&val, cfg.default_traditional)
+                    }
+                    "traditional_style" => {
+                        cfg.traditional_style = TraditionalStyle::parse(&val);
+                    }
                     "page_size" => {
                         if let Ok(n) = val.parse::<usize>() {
                             cfg.page_size = n.clamp(3, 9);
@@ -457,6 +493,21 @@ impl AppConfig {
                         cfg.enable_self_learning = parse_bool(&val, cfg.enable_self_learning)
                     }
                     "enable_vmode" => cfg.enable_vmode = parse_bool(&val, cfg.enable_vmode),
+                    "enable_emoji_suggestions" => {
+                        cfg.enable_emoji_suggestions =
+                            parse_bool(&val, cfg.enable_emoji_suggestions)
+                    }
+                    "auto_halfwidth_punct_after_digit" => {
+                        cfg.auto_halfwidth_punct_after_digit =
+                            parse_bool(&val, cfg.auto_halfwidth_punct_after_digit)
+                    }
+                    "gram_model" => {
+                        cfg.gram_model = if val.trim().is_empty() {
+                            "auto".to_string()
+                        } else {
+                            val
+                        };
+                    }
                     _ => {}
                 },
                 "fuzzy" => match key.as_str() {
@@ -475,6 +526,7 @@ impl AppConfig {
                 },
                 "keymap" => match key.as_str() {
                     "toggle_punctuation" => cfg.key_toggle_punctuation = val,
+                    "toggle_traditional" => cfg.key_toggle_traditional = val,
                     "toggle_lang_ctrl_space" => {
                         cfg.toggle_lang_ctrl_space = parse_bool(&val, cfg.toggle_lang_ctrl_space)
                     }
@@ -601,17 +653,21 @@ mod tests {
     fn toml_roundtrip_preserves_all_fields() {
         let mut cfg = AppConfig::default();
         cfg.state_scope = StateScope::PerApp;
+        cfg.default_traditional = true;
+        cfg.traditional_style = TraditionalStyle::Taiwan;
         cfg.page_size = 7;
         cfg.enable_auto_correct = false;
         cfg.enable_dynamic_rank = false;
         cfg.enable_self_learning = false;
         cfg.enable_vmode = false;
+        cfg.gram_model = "wanxiang-lts-zh-hans.gram".to_string();
         cfg.fuzzy.z_zh = true;
         cfg.fuzzy.an_ang = true;
         cfg.toggle_lang_shift = true;
         cfg.page_brackets = true;
         cfg.word_to_char_mode = "brackets".to_string();
         cfg.key_toggle_punctuation = "Ctrl+;".to_string();
+        cfg.key_toggle_traditional = "Ctrl+Alt+F".to_string();
         cfg.theme_preset = "tokyo_night".to_string();
         cfg.layout = CandidateLayout::Vertical;
         cfg.custom_highlight_bg = Some("#FF6B6B".to_string());

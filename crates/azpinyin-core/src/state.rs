@@ -27,6 +27,7 @@ pub struct InputState {
     pub language: LanguageMode,
     pub punctuation: PunctuationMode,
     pub full_width: bool,
+    pub traditional: bool,
 }
 
 impl Default for InputState {
@@ -36,8 +37,25 @@ impl Default for InputState {
             // Default to English punctuation even in Chinese mode (user preference)
             punctuation: PunctuationMode::English,
             full_width: false,
+            traditional: false,
         }
     }
+}
+
+/// Convert a printable ASCII character (`0x20..=0x7E`) into its Unicode full-width equivalent.
+pub fn to_full_width_char(ch: char) -> Option<char> {
+    match ch {
+        ' ' => Some('\u{3000}'),
+        '!'..='~' => char::from_u32(ch as u32 + 0xFEE0),
+        _ => None,
+    }
+}
+
+/// Convert all printable ASCII characters inside a string to full-width Unicode forms.
+pub fn to_full_width_str(s: &str) -> String {
+    s.chars()
+        .map(|c| to_full_width_char(c).unwrap_or(c))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,6 +113,7 @@ impl Default for StateManager {
             language: LanguageMode::English,
             punctuation: PunctuationMode::English,
             full_width: false,
+            traditional: false,
         };
         for app in [
             "windowsterminal.exe",
@@ -195,6 +214,13 @@ impl StateManager {
     pub fn toggle_full_width(&mut self) -> InputState {
         let mut s = self.current();
         s.full_width = !s.full_width;
+        self.set_current(s);
+        s
+    }
+
+    pub fn toggle_traditional(&mut self) -> InputState {
+        let mut s = self.current();
+        s.traditional = !s.traditional;
         self.set_current(s);
         s
     }

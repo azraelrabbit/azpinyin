@@ -69,6 +69,7 @@ private func parseHexColor(_ raw: String) -> NSColor? {
 /// Supports full theme parity with Windows Direct2D, horizontal & vertical layouts,
 /// zero-focus-steal mouse candidate clicks, pager arrows, multi-monitor clamping, and Mode Toast auto-hide.
 final class CandidatePanel: NSPanel {
+    private let visualEffect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 76))
     private let contentViewBox = CandidateContentView()
     private var toastWorkItem: DispatchWorkItem?
 
@@ -98,9 +99,18 @@ final class CandidatePanel: NSPanel {
         ignoresMouseEvents = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
 
-        contentViewBox.frame = NSRect(x: 0, y: 0, width: 280, height: 76)
+        visualEffect.material = .popover
+        visualEffect.state = .active
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.wantsLayer = true
+        visualEffect.layer?.cornerRadius = 10
+        visualEffect.layer?.masksToBounds = true
+        visualEffect.autoresizingMask = [.width, .height]
+
+        contentViewBox.frame = visualEffect.bounds
         contentViewBox.autoresizingMask = [.width, .height]
-        self.contentView = contentViewBox
+        visualEffect.addSubview(contentViewBox)
+        self.contentView = visualEffect
     }
 
     override var canBecomeKey: Bool { false }
@@ -108,6 +118,7 @@ final class CandidatePanel: NSPanel {
 
     func applyThemeWireLine(_ line: String) {
         if let theme = PanelTheme.parseWireLine(line) {
+            visualEffect.layer?.cornerRadius = theme.cornerRadius
             contentViewBox.setTheme(theme)
         }
     }
@@ -338,9 +349,10 @@ private final class CandidateContentView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        // Rounded translucent/opaque card matching configured theme
+        // Translucent theme tint layered over native macOS NSVisualEffectView frosted glass
         let cardPath = NSBezierPath(roundedRect: bounds, xRadius: theme.cornerRadius, yRadius: theme.cornerRadius)
-        theme.background.setFill()
+        let bgAlpha = min(theme.background.alphaComponent, 0.88)
+        theme.background.withAlphaComponent(bgAlpha).setFill()
         cardPath.fill()
 
         theme.border.setStroke()

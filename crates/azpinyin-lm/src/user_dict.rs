@@ -196,6 +196,7 @@ impl UserDict {
                 writeln!(w, "D\t{}\t{}", py, text)?;
             }
             w.flush()?;
+            w.get_ref().sync_all()?;
         }
         if path.exists() {
             let _ = fs::remove_file(path);

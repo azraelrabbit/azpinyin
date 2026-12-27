@@ -20,6 +20,10 @@
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>AzPinyin</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -32,6 +36,8 @@
     <string>AzPinyinController</string>
     <key>TISInputSourceID</key>
     <string>dev.azpinyin.inputmethod.AzPinyin</string>
+    <key>tsInputMethodIconFileKey</key>
+    <string>AzPinyinMenuIcon.tiff</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>

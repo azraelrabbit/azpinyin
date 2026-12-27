@@ -137,6 +137,7 @@ pub enum Action {
     ToggleLanguage,
     TogglePunctuation,
     ToggleFullWidth,
+    ToggleTraditional,
     CommitSelected,
     CommitRaw,
     SelectCandidate(usize),
@@ -170,6 +171,18 @@ impl Default for Keymap {
         let mut global_bindings = HashMap::new();
         global_bindings.insert(KeyChord::new(Modifiers::CTRL, KeyCode::Period), Action::TogglePunctuation);
         global_bindings.insert(KeyChord::new(Modifiers::CTRL, KeyCode::Space), Action::ToggleLanguage);
+        global_bindings.insert(
+            KeyChord::new(
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                    meta: false,
+                },
+                KeyCode::Char('f'),
+            ),
+            Action::ToggleTraditional,
+        );
 
         let mut composing_bindings = HashMap::new();
         composing_bindings.insert(KeyChord::new(Modifiers::NONE, KeyCode::Space), Action::CommitSelected);
@@ -251,7 +264,15 @@ impl Keymap {
             return None;
         }
 
-        let chord = KeyChord::new(event.modifiers, event.code);
+        let norm_code = if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta {
+            match event.code {
+                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                other => other,
+            }
+        } else {
+            event.code
+        };
+        let chord = KeyChord::new(event.modifiers, norm_code);
         if let Some(&action) = self.global_bindings.get(&chord) {
             return Some(action);
         }
