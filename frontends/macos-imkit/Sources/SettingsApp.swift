@@ -102,6 +102,12 @@ final class SettingsAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         let cfgPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/azpinyin/config.toml").path
         proc.arguments = ["--bridge", "--config", cfgPath]
+        var env = ProcessInfo.processInfo.environment
+        if let bundleVer = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !bundleVer.isEmpty {
+            env["AZPINYIN_BUNDLE_VERSION"] = bundleVer
+        }
+        proc.environment = env
 
         let inPipe = Pipe()
         let outPipe = Pipe()

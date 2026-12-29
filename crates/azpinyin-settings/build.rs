@@ -16,7 +16,36 @@ fn find_rc_exe() -> Option<PathBuf> {
     versions.pop()
 }
 
+fn resolve_git_short_commit() -> String {
+    if let Ok(v) = std::env::var("AZPINYIN_GIT_COMMIT") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev".to_string())
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=AZPINYIN_VERSION");
+    println!("cargo:rerun-if-env-changed=AZPINYIN_GIT_COMMIT");
+    let app_version = std::env::var("AZPINYIN_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let git_commit = resolve_git_short_commit();
+    println!("cargo:rustc-env=AZPINYIN_APP_VERSION={app_version}");
+    println!("cargo:rustc-env=AZPINYIN_GIT_COMMIT={git_commit}");
+
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
         let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();

@@ -109,6 +109,9 @@ if (-not $SkipBuild) {
             $env:LIB = "$msvc\lib\x64;$sdkLibRoot\um\x64;$sdkLibRoot\ucrt\x64"
         }
     }
+    $env:AZPINYIN_VERSION = $Version
+    $gitCommit = (git -C $RepoRoot rev-parse --short HEAD 2>$null)
+    if ($gitCommit) { $env:AZPINYIN_GIT_COMMIT = $gitCommit.Trim() }
     $cargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "-p", "azpinyin-daemon", "-p", "azpinyin-settings", "-p", "azpinyin-tsf")
     if ($Release) { $cargoArgs += "--release" }
     & cargo @cargoArgs

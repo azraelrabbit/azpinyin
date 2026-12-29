@@ -30,8 +30,15 @@ for arg in "$@"; do
   esac
 done
 
-echo "=== [1/7] 编译 Rust 引擎 (azpinyin-daemon & azpinyin-settings) ==="
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p azpinyin-daemon -p azpinyin-settings
+BASE_VERSION="$(grep -m1 '^version' "$ROOT_DIR/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+BASE_VERSION="${BASE_VERSION:-0.1.0}"
+BUILD_NUM="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
+VERSION="${BASE_VERSION}.${BUILD_NUM}"
+GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)"
+
+echo "=== [1/7] 编译 Rust 引擎 (azpinyin-daemon & azpinyin-settings, v$VERSION) ==="
+AZPINYIN_VERSION="$VERSION" AZPINYIN_GIT_COMMIT="$GIT_COMMIT" \
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p azpinyin-daemon -p azpinyin-settings
 
 BIN_DIR="$ROOT_DIR/target/$TARGET_SUBDIR"
 if [[ ! -x "$BIN_DIR/azpinyin-daemon" || ! -x "$BIN_DIR/azpinyin-settings" ]]; then
@@ -83,6 +90,10 @@ mkdir -p \
   "$APP_DIR/Contents/Resources/zh-Hans.lproj" \
   "$APP_DIR/Contents/Resources/en.lproj"
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP_DIR/Contents/Info.plist" || true
+fi
 cat > "$APP_DIR/Contents/Resources/Base.lproj/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "azpinyin 中文拼音";
 "CFBundleName" = "azpinyin";
@@ -154,6 +165,10 @@ swiftc \
 echo "=== [5/7] 编译原生 WKWebView 设置中心 (AzPinyinSettings.app) ==="
 mkdir -p "$SETTINGS_APP/Contents/MacOS" "$SETTINGS_APP/Contents/Resources"
 cp -f "$ROOT_DIR/frontends/macos-imkit/SettingsInfo.plist" "$SETTINGS_APP/Contents/Info.plist"
+if [[ -x /usr/libexec/PlistBuddy ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$SETTINGS_APP/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$SETTINGS_APP/Contents/Info.plist" || true
+fi
 cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
 if [[ -f "$ICNS_OUT" ]]; then
   cp -f "$ICNS_OUT" "$SETTINGS_APP/Contents/Resources/AzPinyinSettings.icns"

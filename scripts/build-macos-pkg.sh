@@ -59,11 +59,13 @@ done
 if [[ -z "$VERSION" ]]; then
   VERSION="${BASE_VERSION}.${BUILD_NUM}"
 fi
-echo "打包版本号: $VERSION (Bundle build: $BUILD_NUM)"
+GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)"
+echo "打包版本号: $VERSION (Bundle build: $BUILD_NUM, commit: $GIT_COMMIT)"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "=== [1/5] 编译 Rust 引擎 ($TARGET_SUBDIR) ==="
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p azpinyin-daemon -p azpinyin-settings
+  AZPINYIN_VERSION="$VERSION" AZPINYIN_GIT_COMMIT="$GIT_COMMIT" \
+    cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p azpinyin-daemon -p azpinyin-settings
 fi
 
 BIN_DIR="$ROOT_DIR/target/$TARGET_SUBDIR"

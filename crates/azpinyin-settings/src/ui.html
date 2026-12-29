@@ -39,8 +39,28 @@
     flex-shrink: 0;
   }
   .brand { padding: 6px 12px 16px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+  .brand-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
   .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+  .version-pill {
+    font-size: 11px; font-weight: 600; color: var(--accent);
+    background: rgba(76,141,255,0.14); border: 1px solid rgba(76,141,255,0.32);
+    padding: 2px 7px; border-radius: 999px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
   .brand p { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .about-hero { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .about-title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .about-ver-badge {
+    font-size: 13px; font-weight: 600; color: #fff; background: var(--accent);
+    padding: 3px 10px; border-radius: 999px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .about-desc { color: var(--muted); font-size: 13px; margin-top: 6px; line-height: 1.6; }
+  .meta-val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px; color: var(--text); user-select: text; word-break: break-all; text-align: right;
+  }
+  .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .status-dot.online { background: var(--ok); }
+  .status-dot.offline { background: var(--danger); }
   .nav-btn {
     background: transparent; border: none; color: var(--muted); text-align: left;
     padding: 9px 12px; border-radius: 8px; cursor: pointer; font-size: 14px; transition: 0.14s;
@@ -116,7 +136,10 @@
 <body>
 <aside>
   <div class="brand">
-    <h1>azpinyin</h1>
+    <div class="brand-row">
+      <h1>azpinyin</h1>
+      <span id="brandVersion" class="version-pill">v--</span>
+    </div>
     <p>纯粹 · 稳定 · 零端口</p>
   </div>
   <button class="nav-btn active" data-tab="theme">外观与主题</button>
@@ -125,6 +148,7 @@
   <button class="nav-btn" data-tab="fuzzy">模糊音规则</button>
   <button class="nav-btn" data-tab="lexicon">词库与自学习</button>
   <button class="nav-btn" data-tab="advanced">高级与 V 模式</button>
+  <button class="nav-btn" data-tab="about">关于</button>
   <div class="sidebar-footer">
     <button class="btn btn-primary" id="saveBtn">保存并热应用</button>
     <button class="btn btn-ghost" id="resetBtn">还原默认设置</button>
@@ -437,6 +461,71 @@
       <h2>V 模式自定义短语（输入 v + 触发词）</h2>
       <div id="snippetsList" class="kv-list"></div>
       <div><button class="btn btn-ghost" id="addSnippetBtn">+ 添加 V 模式短语</button></div>
+    </div>
+  </section>
+
+  <!-- 7. 关于 -->
+  <section id="tab-about">
+    <div class="card">
+      <div class="about-hero">
+        <div>
+          <div class="about-title">
+            <span>azpinyin 中文拼音输入法</span>
+            <span id="aboutVersionBadge" class="about-ver-badge">v--</span>
+          </div>
+          <p class="about-desc">
+            用 Rust 与原生系统前端（macOS IMKit / Windows TSF）构建的极速离线中文拼音输入法：零云端上传、零广告弹窗、零本地端口监听。
+          </p>
+        </div>
+        <button class="btn btn-ghost" id="aboutRefreshBtn">刷新状态</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>版本与运行环境</h2>
+      <div class="row">
+        <div class="row-info">当前版本</div>
+        <div class="meta-val" id="aboutVersion">--</div>
+      </div>
+      <div class="row">
+        <div class="row-info">构建提交 (Git Commit)</div>
+        <div class="meta-val" id="aboutCommit">--</div>
+      </div>
+      <div class="row">
+        <div class="row-info">运行平台</div>
+        <div class="meta-val" id="aboutPlatform">--</div>
+      </div>
+      <div class="row">
+        <div class="row-info">后台引擎状态<small>通过本地 IPC 与 azpinyin-daemon 通信</small></div>
+        <div class="meta-val" id="aboutDaemonStatus">--</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>本地配置文件与词库路径</h2>
+      <div class="row">
+        <div class="row-info">配置文件 (config.toml)</div>
+        <div class="meta-val" id="aboutConfigPath">--</div>
+      </div>
+      <div class="row">
+        <div class="row-info">自学习词库 (user_dict.tsv)</div>
+        <div class="meta-val" id="aboutUserDictPath">--</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>开源协议与项目主页</h2>
+      <div class="row">
+        <div class="row-info">开源许可证<small>内置第三方词库与语言模型遵循各自协议（详见 THIRD_PARTY_NOTICES.md）</small></div>
+        <div class="meta-val" id="aboutLicense">MIT</div>
+      </div>
+      <div class="row">
+        <div class="row-info">GitHub 仓库</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="meta-val" id="aboutRepoUrl">https://github.com/azraelrabbit/azpinyin</span>
+          <button class="btn btn-ghost" id="copyRepoBtn" style="padding:4px 10px;font-size:12px;">复制</button>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -1154,14 +1243,48 @@ document.getElementById("gramCustomDownloadBtn").onclick = () => {
 
 document.getElementById("saveBtn").onclick = () => postNative("SAVE:" + collectToToml());
 document.getElementById("resetBtn").onclick = () => postNative("RESET");
+document.getElementById("aboutRefreshBtn").onclick = () => {
+  postNative("GET_ABOUT");
+  showToast("已刷新版本与引擎状态", true);
+};
+document.getElementById("copyRepoBtn").onclick = () => {
+  const url = document.getElementById("aboutRepoUrl").textContent || "";
+  if (navigator.clipboard && url) {
+    navigator.clipboard.writeText(url).then(
+      () => showToast("已复制项目地址", true),
+      () => showToast("复制失败，请手动选中复制", false)
+    );
+  }
+};
+
+function renderAbout(info) {
+  if (!info) return;
+  const ver = info.version ? `v${info.version}` : "v--";
+  document.getElementById("brandVersion").textContent = ver;
+  document.getElementById("aboutVersionBadge").textContent = ver;
+  document.getElementById("aboutVersion").textContent = ver;
+  document.getElementById("aboutCommit").textContent = info.git_commit || "--";
+  document.getElementById("aboutPlatform").textContent = info.platform || "--";
+  const statusEl = document.getElementById("aboutDaemonStatus");
+  statusEl.innerHTML = info.daemon_online
+    ? '<span class="status-dot online"></span>运行中 (已连接)'
+    : '<span class="status-dot offline"></span>未连接';
+  document.getElementById("aboutConfigPath").textContent = info.config_path || "--";
+  document.getElementById("aboutUserDictPath").textContent = info.user_dict_path || "--";
+  document.getElementById("aboutLicense").textContent = info.license || "MIT";
+  document.getElementById("aboutRepoUrl").textContent = info.repo_url || "https://github.com/azraelrabbit/azpinyin";
+}
 
 window.__azpinyinReceive = function(data) {
   const raw = String(data || "");
   if (raw.startsWith("CONFIG:")) {
     state = JSON.parse(raw.slice(7));
     hydrateUI();
+    postNative("GET_ABOUT");
     postNative("LIST_USER_DICT");
     postNative("LIST_GRAMS");
+  } else if (raw.startsWith("ABOUT:")) {
+    renderAbout(JSON.parse(raw.slice(6)));
   } else if (raw.startsWith("USERDICT:")) {
     userDictData = JSON.parse(raw.slice(9));
     renderUserDictTable();

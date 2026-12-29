@@ -206,6 +206,9 @@ pub fn handle_bridge_message(msg: &str, config_path: &Path) -> String {
         let cfg = AppConfig::load_or_default(config_path);
         return format!("CONFIG:{}", config_to_json(&cfg));
     }
+    if msg == "GET_ABOUT" {
+        return format!("ABOUT:{}", about_to_json(config_path, &user_dict_path));
+    }
     if msg == "RESET" {
         let cfg = AppConfig::default();
         let _ = cfg.save(config_path);
@@ -330,6 +333,46 @@ pub fn handle_bridge_message(msg: &str, config_path: &Path) -> String {
         };
     }
     "ERROR:unknown command".to_string()
+}
+
+fn app_version() -> String {
+    if let Ok(v) = std::env::var("AZPINYIN_BUNDLE_VERSION") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    env!("AZPINYIN_APP_VERSION").to_string()
+}
+
+fn platform_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os} ({arch})")
+}
+
+fn about_to_json(config_path: &Path, user_dict_path: &Path) -> String {
+    let version = app_version();
+    let git_commit = env!("AZPINYIN_GIT_COMMIT");
+    let platform = platform_label();
+    let daemon_online = send_ipc_request(&DaemonRequest::Ping).is_some();
+    format!(
+        "{{\"version\":\"{}\",\"git_commit\":\"{}\",\"platform\":\"{}\",\"daemon_online\":{},\"config_path\":\"{}\",\"user_dict_path\":\"{}\",\"license\":\"MIT\",\"repo_url\":\"https://github.com/azraelrabbit/azpinyin\"}}",
+        json_esc(&version),
+        json_esc(git_commit),
+        json_esc(&platform),
+        daemon_online,
+        json_esc(&config_path.display().to_string()),
+        json_esc(&user_dict_path.display().to_string()),
+    )
 }
 
 fn user_dict_to_json(ud: &UserDict) -> String {
@@ -1430,5 +1473,17 @@ mod tests {
         assert!(status.starts_with("GRAMSTATUS:"));
 
         let _ = std::fs::remove_file(&tmp_cfg);
+    }
+
+    #[test]
+    fn bridge_about_returns_version_and_metadata() {
+        let tmp_cfg = std::env::temp_dir().join("azpinyin_about_bridge_test.toml");
+        let resp = handle_bridge_message("GET_ABOUT", &tmp_cfg);
+        assert!(resp.starts_with("ABOUT:"));
+        assert!(resp.contains("\"version\":\""));
+        assert!(resp.contains("\"git_commit\":\""));
+        assert!(resp.contains("\"platform\":\""));
+        assert!(resp.contains("\"license\":\"MIT\""));
+        assert!(resp.contains("azraelrabbit/azpinyin"));
     }
 }
