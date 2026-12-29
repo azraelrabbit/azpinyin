@@ -2,3 +2,8 @@
 *.swift text eol=lf
 *.plist text eol=lf
 *.ps1 text eol=crlf
+*.pdf binary
+*.png binary
+*.ico binary
+*.icns binary
+*.tiff binary

@@ -129,7 +129,16 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist" || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$APP_DIR/Contents/Info.plist" || true
 fi
-mkdir -p "$APP_DIR/Contents/Resources/zh-Hans.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+mkdir -p \
+  "$APP_DIR/Contents/Resources/Base.lproj" \
+  "$APP_DIR/Contents/Resources/zh-Hans.lproj" \
+  "$APP_DIR/Contents/Resources/en.lproj"
+cat > "$APP_DIR/Contents/Resources/Base.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin 中文拼音";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin 中文拼音";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin 中文拼音";
+EOF
 cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "azpinyin 中文拼音";
 "CFBundleName" = "azpinyin";
@@ -142,15 +151,22 @@ cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 "dev.azpinyin.inputmethod.AzPinyin" = "azpinyin Pinyin";
 "dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin Pinyin";
 EOF
-if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
-  if command -v tiffutil >/dev/null 2>&1; then
-    tiffutil -cathidpicheck \
-      "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" \
-      "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" \
-      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
-  else
-    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
-  fi
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "$APP_DIR/Contents/Info.plist"
+  for sf in \
+    "$APP_DIR/Contents/Resources/Base.lproj/InfoPlist.strings" \
+    "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" \
+    "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings"; do
+    plutil -lint "$sf"
+    plutil -convert binary1 "$sf"
+  done
+fi
+if [[ -f "$ROOT_DIR/assets/icons/AzPinyinMenuIconTemplate.pdf" ]]; then
+  cp -f "$ROOT_DIR/assets/icons/AzPinyinMenuIconTemplate.pdf" \
+    "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.pdf"
+else
+  echo "错误：未找到矢量菜单栏模板图标 assets/icons/AzPinyinMenuIconTemplate.pdf" >&2
+  exit 1
 fi
 
 ICNS_OUT="$WORK_DIR/AzPinyin.icns"
@@ -238,21 +254,27 @@ echo "=== [4/5] 生成安装脚本与组件包 (pkgbuild) ==="
 cat > "$PKG_SCRIPTS/preinstall" <<'EOF'
 #!/usr/bin/env bash
 set -e
-CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+CONSOLE_USER="$(echo "show State:/Users/ConsoleUser" | scutil 2>/dev/null | awk '/Name :/ && !/loginwindow/ {print $3; exit}')"
+if [[ -z "$CONSOLE_USER" ]]; then
+  CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+fi
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
   if [[ -n "$CONSOLE_UID" ]]; then
     launchctl bootout "gui/$CONSOLE_UID/dev.azpinyin.daemon" 2>/dev/null || true
-    # 清理早期用户级 LaunchAgent 避免双实例冲突
+    # 清理早期用户级 LaunchAgent 与用户级 Input Methods 副本，避免双份 Bundle ID 冲突
     USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-    if [[ -n "$USER_HOME" && -f "$USER_HOME/Library/LaunchAgents/dev.azpinyin.daemon.plist" ]]; then
+    if [[ -n "$USER_HOME" ]]; then
       rm -f "$USER_HOME/Library/LaunchAgents/dev.azpinyin.daemon.plist"
+      rm -rf "$USER_HOME/Library/Input Methods/AzPinyin.app"
     fi
   fi
 fi
 pkill -x azpinyin-daemon 2>/dev/null || true
 pkill -x AzPinyinSettings 2>/dev/null || true
 pkill -x AzPinyin 2>/dev/null || true
+# 彻底清除旧版系统输入法包，避免覆盖安装残留旧图标/旧签名/失效资源导致 TextInputMenuAgent 读出空白
+rm -rf "/Library/Input Methods/AzPinyin.app"
 exit 0
 EOF
 
@@ -267,12 +289,14 @@ chown root:wheel "$PLIST"
 chmod 644 "$PLIST"
 chmod -R a+rX "$APP" "$SUPPORT"
 xattr -rd com.apple.quarantine "$APP" "$SUPPORT" >/dev/null 2>&1 || true
+touch "/Library/Input Methods" "$APP" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
 
-# 注册到 LaunchServices（系统级）
+# 刷新 LaunchServices 缓存（先注销旧记录再强制注册，防止沿用旧版 Info.plist / 图标缓存）
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREG" -u "$APP" >/dev/null 2>&1 || true
 "$LSREG" -f "$APP" >/dev/null 2>&1 || true
 
-# 立即在当前登录用户的 GUI 会话 + 用户身份下启动 LaunchAgent 并注册/启用 TIS 输入源（免注销立即生效）
+# 立即在当前登录用户的 GUI 会话 + 用户身份下启动 LaunchAgent、注册/启用 TIS 输入源并重启菜单栏代理（免注销立即刷新图标与名称）
 # 注意：launchctl asuser 仅切换 Mach 会话，不会切换 EUID，必须配合 sudo -u 才能写入当前用户的 HIToolbox 偏好！
 CONSOLE_USER="$(echo "show State:/Users/ConsoleUser" | scutil 2>/dev/null | awk '/Name :/ && !/loginwindow/ {print $3; exit}')"
 if [[ -z "$CONSOLE_USER" ]]; then
@@ -283,10 +307,15 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "log
   if [[ -n "$CONSOLE_UID" ]]; then
     launchctl bootout "gui/$CONSOLE_UID/dev.azpinyin.daemon" 2>/dev/null || true
     launchctl bootstrap "gui/$CONSOLE_UID" "$PLIST" 2>/dev/null || true
+    launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" "$LSREG" -u "$APP" >/dev/null 2>&1 || true
     launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" "$LSREG" -f "$APP" >/dev/null 2>&1 || true
     launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" \
       "$APP/Contents/MacOS/AzPinyin" --register --enable >/tmp/azpinyin-postinstall.log 2>&1 || true
     chmod 644 /tmp/azpinyin-postinstall.log 2>/dev/null || true
+    # 重启 TextInputMenuAgent / TextInputSwitcher，强制丢弃旧 CFBundle / InfoPlist.strings / 图标缓存
+    pkill -x AzPinyin 2>/dev/null || true
+    launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" \
+      killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
   fi
 fi
 exit 0

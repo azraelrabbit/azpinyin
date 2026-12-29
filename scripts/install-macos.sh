@@ -77,8 +77,18 @@ done
 
 echo "=== [4/7] 编译原生 Swift IMKit 输入法 (AzPinyin.app) ==="
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/zh-Hans.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+mkdir -p \
+  "$APP_DIR/Contents/MacOS" \
+  "$APP_DIR/Contents/Resources/Base.lproj" \
+  "$APP_DIR/Contents/Resources/zh-Hans.lproj" \
+  "$APP_DIR/Contents/Resources/en.lproj"
 cp -f "$ROOT_DIR/frontends/macos-imkit/Info.plist" "$APP_DIR/Contents/Info.plist"
+cat > "$APP_DIR/Contents/Resources/Base.lproj/InfoPlist.strings" <<'EOF'
+"CFBundleDisplayName" = "azpinyin 中文拼音";
+"CFBundleName" = "azpinyin";
+"dev.azpinyin.inputmethod.AzPinyin" = "azpinyin 中文拼音";
+"dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin 中文拼音";
+EOF
 cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "azpinyin 中文拼音";
 "CFBundleName" = "azpinyin";
@@ -91,17 +101,24 @@ cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 "dev.azpinyin.inputmethod.AzPinyin" = "azpinyin Pinyin";
 "dev.azpinyin.inputmethod.AzPinyin.Hans" = "azpinyin Pinyin";
 EOF
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "$APP_DIR/Contents/Info.plist"
+  for sf in \
+    "$APP_DIR/Contents/Resources/Base.lproj/InfoPlist.strings" \
+    "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" \
+    "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings"; do
+    plutil -lint "$sf"
+    plutil -convert binary1 "$sf"
+  done
+fi
 
-# 生成 macOS 原生 Retina 模板菜单栏图标 (AzPinyinMenuIconTemplate.tiff: 18x18@1x + 36x36@2x，自动适配浅/深色菜单栏)
-if [[ -f "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" && -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" ]]; then
-  if command -v tiffutil >/dev/null 2>&1; then
-    tiffutil -cathidpicheck \
-      "$ROOT_DIR/assets/icons/macos_menu_icon_18.png" \
-      "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" \
-      -out "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
-  else
-    cp -f "$ROOT_DIR/assets/icons/macos_menu_icon_36.png" "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.tiff"
-  fi
+# 安装 macOS 原生矢量模板菜单栏图标 (AzPinyinMenuIconTemplate.pdf，配合 TISIconIsTemplate 自动适配浅/深色菜单栏)
+if [[ -f "$ROOT_DIR/assets/icons/AzPinyinMenuIconTemplate.pdf" ]]; then
+  cp -f "$ROOT_DIR/assets/icons/AzPinyinMenuIconTemplate.pdf" \
+    "$APP_DIR/Contents/Resources/AzPinyinMenuIconTemplate.pdf"
+else
+  echo "错误：未找到矢量菜单栏模板图标 assets/icons/AzPinyinMenuIconTemplate.pdf" >&2
+  exit 1
 fi
 
 # 生成标准 macOS HIG 多分辨率应用图标 (.icns，带 10% 画布边距圆角矩形)
@@ -183,8 +200,14 @@ cat > "$PLIST_PATH" <<EOF
 </plist>
 EOF
 
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+touch "$HOME/Library/Input Methods" "$APP_DIR" "$APP_DIR/Contents/Info.plist" >/dev/null 2>&1 || true
+"$LSREG" -u "$APP_DIR" >/dev/null 2>&1 || true
+"$LSREG" -f "$APP_DIR" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null || launchctl load -w "$PLIST_PATH"
 "$APP_DIR/Contents/MacOS/AzPinyin" --register --enable >/dev/null 2>&1 || true
+pkill -x AzPinyin 2>/dev/null || true
+killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
 
 echo ""
 echo "安装完成！"

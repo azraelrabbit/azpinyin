@@ -51,6 +51,12 @@ rm -rf "$USER_APP_DIR"
 if [[ -d "$SYS_APP_DIR" ]]; then
   rm -rf "$SYS_APP_DIR" 2>/dev/null || echo "  提示：移除系统级输入法 ($SYS_APP_DIR) 需使用 sudo。"
 fi
+if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$(id -u)" -eq 0 ]]; then
+  launchctl asuser "$TARGET_UID" sudo -H -u "$TARGET_USER" \
+    killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
+else
+  killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
+fi
 
 echo "=== [3/4] 清理 Unix Socket、锁文件、日志与 pkg 记录 ==="
 USER_SAFE="$(printf '%s' "${TARGET_USER:-default}" | tr -cd 'A-Za-z0-9_-')"

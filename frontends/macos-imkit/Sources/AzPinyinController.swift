@@ -880,8 +880,10 @@ enum AzPinyinApp {
                 for src in sorted {
                     let sid = Self.tisStringProperty(src, kTISPropertyInputSourceID) ?? "<unknown>"
                     let stype = Self.tisStringProperty(src, kTISPropertyInputSourceType) ?? "<unknown>"
+                    let name = Self.tisStringProperty(src, kTISPropertyLocalizedName) ?? "<nil>"
+                    let iconUrl = Self.tisURLProperty(src, kTISPropertyIconImageURL)?.path ?? "<nil>"
                     let rc = TISEnableInputSource(src)
-                    print("TISEnableInputSource(\(sid) [\(stype)]) = \(rc)")
+                    print("TISEnableInputSource(\(sid) [\(stype)] name=\"\(name)\" icon=\"\(iconUrl)\") = \(rc)")
                 }
             }
             exit(regStatus == noErr ? 0 : 1)
@@ -894,5 +896,10 @@ enum AzPinyinApp {
     private static func tisStringProperty(_ src: TISInputSource, _ key: CFString) -> String? {
         guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
         return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    private static func tisURLProperty(_ src: TISInputSource, _ key: CFString) -> URL? {
+        guard let raw = TISGetInputSourceProperty(src, key) else { return nil }
+        return Unmanaged<CFURL>.fromOpaque(raw).takeUnretainedValue() as URL
     }
 }

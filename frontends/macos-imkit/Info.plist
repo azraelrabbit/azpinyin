@@ -3,12 +3,14 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
     <key>CFBundleLocalizations</key>
     <array>
         <string>zh-Hans</string>
         <string>en</string>
     </array>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
     <key>CFBundleExecutable</key>
     <string>AzPinyin</string>
     <key>CFBundleIdentifier</key>
@@ -41,8 +43,10 @@
     <string>AzPinyin_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>AzPinyinController</string>
+    <key>TISIconIsTemplate</key>
+    <true/>
     <key>tsInputMethodIconFileKey</key>
-    <string>AzPinyinMenuIconTemplate.tiff</string>
+    <string>AzPinyinMenuIconTemplate.pdf</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>Hans</string>
@@ -59,16 +63,18 @@
                 <string>dev.azpinyin.inputmethod.AzPinyin.Hans</string>
                 <key>TISIntendedLanguage</key>
                 <string>zh-Hans</string>
+                <key>TISIconIsTemplate</key>
+                <true/>
                 <key>tsInputModeAlternateMenuIconFileKey</key>
-                <string>AzPinyinMenuIconTemplate.tiff</string>
+                <string>AzPinyinMenuIconTemplate.pdf</string>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
                 <true/>
                 <key>tsInputModeMenuIconFileKey</key>
-                <string>AzPinyinMenuIconTemplate.tiff</string>
+                <string>AzPinyinMenuIconTemplate.pdf</string>
                 <key>tsInputModePaletteIconFileKey</key>
-                <string>AzPinyinMenuIconTemplate.tiff</string>
+                <string>AzPinyinMenuIconTemplate.pdf</string>
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
