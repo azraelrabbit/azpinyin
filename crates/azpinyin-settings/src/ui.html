@@ -283,8 +283,14 @@
 
     <div class="card">
       <h2>应用程序初始模式规则</h2>
+      <p style="color:var(--muted);font-size:12.5px;margin-bottom:10px;line-height:1.5;">
+        命中下方列表的应用（默认含常见终端与 IDE）会优先按规则初始为英文，优先级高于上方「选择输入法默认模式」。如希望所有应用（含终端/IDE）都默认中文，点击「清空全部规则」并保存即可。
+      </p>
       <div id="appRulesList" class="kv-list"></div>
-      <div><button class="btn btn-ghost" id="addAppRuleBtn">+ 添加应用规则</button></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-ghost" id="addAppRuleBtn">+ 添加应用规则</button>
+        <button class="btn btn-ghost" id="clearAppRulesBtn">清空全部规则</button>
+      </div>
     </div>
   </section>
 
@@ -937,6 +943,11 @@ document.getElementById("clearColorsBtn").onclick = () => {
   updatePreview();
 };
 document.getElementById("addAppRuleBtn").onclick = () => { state.app_rules["newapp.exe"] = "en"; renderAppRules(); };
+document.getElementById("clearAppRulesBtn").onclick = () => {
+  state.app_rules = {};
+  renderAppRules();
+  showToast("已清空全部应用规则（点击「保存并热应用」生效）", true);
+};
 document.getElementById("addPhraseBtn").onclick = () => {
   state.custom_phrases["code"] = "自定义短语";
   renderKvEditor("customPhrasesList", state.custom_phrases, "拼音编码 (如 mymail)", "短语内容");

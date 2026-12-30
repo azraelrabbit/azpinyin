@@ -140,6 +140,55 @@ impl StateManager {
         self.app_rules.insert(app_id.to_ascii_lowercase(), state);
     }
 
+    /// Synchronize updated config defaults & app rules into `StateManager`.
+    /// - Updates `global_state` and refreshes cached `window_states` / `app_states` whenever
+    ///   `scope`, `default_state`, or `app_rules` actually changed (or on initial startup before
+    ///   any window has been focused), so changing `default_language` or removing an `app_rules`
+    ///   entry in Settings takes effect immediately without restarting.
+    /// - Leaves remembered per-window states untouched when only unrelated settings (e.g. theme)
+    ///   were reloaded.
+    pub fn apply_config_defaults(
+        &mut self,
+        scope: StateScope,
+        default_state: InputState,
+        app_rules: HashMap<String, InputState>,
+    ) {
+        let changed = self.scope != scope
+            || self.default_state != default_state
+            || self.app_rules != app_rules;
+        let cold_boot = self.active_app.is_empty()
+            && self.window_states.is_empty()
+            && self.app_states.is_empty();
+
+        self.scope = scope;
+        self.default_state = default_state;
+        self.app_rules = app_rules;
+
+        if changed || cold_boot {
+            self.global_state = default_state;
+            self.window_states.clear();
+            self.app_states.clear();
+            if !self.active_app.is_empty() {
+                let fallback = self
+                    .app_rules
+                    .get(&self.active_app)
+                    .copied()
+                    .unwrap_or(self.default_state);
+                match self.scope {
+                    StateScope::PerWindow => {
+                        self.window_states.insert(self.active_window, fallback);
+                    }
+                    StateScope::PerApp => {
+                        self.app_states.insert(self.active_app.clone(), fallback);
+                    }
+                    StateScope::Global => {
+                        self.global_state = fallback;
+                    }
+                }
+            }
+        }
+    }
+
     /// Called by platform frontend (TSF / IMKit) whenever OS focus changes to a window.
     /// Restores the exact previously remembered state without ever clobbering English back to Chinese.
     pub fn on_focus_change(&mut self, app_id: &str, window_id: u64) -> InputState {
@@ -316,5 +365,44 @@ mod tests {
         // Switch to English language -> punctuation stays ASCII even if punct flag is Chinese
         mgr.toggle_language();
         assert_eq!(mgr.map_punctuation('.'), None);
+    }
+
+    #[test]
+    fn apply_config_defaults_updates_language_and_preserves_state_on_noop_reload() {
+        let mut mgr = StateManager::default();
+        let en_state = InputState {
+            language: LanguageMode::English,
+            punctuation: PunctuationMode::English,
+            full_width: false,
+            traditional: false,
+        };
+        let zh_state = InputState {
+            language: LanguageMode::Chinese,
+            punctuation: PunctuationMode::English,
+            full_width: false,
+            traditional: false,
+        };
+
+        // Global scope: changing default_language must immediately update global_state
+        mgr.apply_config_defaults(StateScope::Global, en_state, HashMap::new());
+        assert_eq!(mgr.current().language, LanguageMode::English);
+        mgr.apply_config_defaults(StateScope::Global, zh_state, HashMap::new());
+        assert_eq!(mgr.current().language, LanguageMode::Chinese);
+
+        // Per-window: removing an app rule that forced English must immediately refresh active window
+        let mut rules = HashMap::new();
+        rules.insert("com.mitchellh.ghostty".to_string(), en_state);
+        mgr.apply_config_defaults(StateScope::PerWindow, zh_state, rules);
+        mgr.on_focus_change("com.mitchellh.ghostty", 100);
+        assert_eq!(mgr.current().language, LanguageMode::English);
+
+        mgr.apply_config_defaults(StateScope::PerWindow, zh_state, HashMap::new());
+        assert_eq!(mgr.current().language, LanguageMode::Chinese);
+
+        // Unrelated reload (same scope/default/rules) must preserve manual per-window toggle
+        mgr.toggle_language();
+        assert_eq!(mgr.current().language, LanguageMode::English);
+        mgr.apply_config_defaults(StateScope::PerWindow, zh_state, HashMap::new());
+        assert_eq!(mgr.current().language, LanguageMode::English);
     }
 }

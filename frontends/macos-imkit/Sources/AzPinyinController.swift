@@ -252,6 +252,7 @@ final class AzPinyinController: IMKInputController {
 
     private var isComposingLocally = false
     private var currentPreedit = ""
+    private var focusSynced = false
     private var tapModifierArmed: UInt16? = nil
     private var tapModifierTime: TimeInterval = 0
     private var ctrlShiftChordArmed = false
@@ -267,30 +268,73 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
+    private func syncClientFocus(_ client: IMKTextInput) {
+        let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
+        let winId = computeStableWindowId(client: client, appId: appId)
+        if ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
+            focusSynced = true
+            syncSecureMode(force: true, allowReviveWait: false)
+            syncThemeFromDaemon(allowReviveWait: false)
+        } else {
+            focusSynced = false
+            // Daemon is still cold-starting: never stall main thread;
+            // wake daemon asynchronously and replay focus/theme as soon as it binds.
+            UnixIpcClient.warmUpDaemonInBackground { [weak self] in
+                guard let self = self, Self.activeController === self else { return }
+                if self.ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
+                    self.focusSynced = true
+                    self.syncSecureMode(force: true, allowReviveWait: false)
+                    self.syncThemeFromDaemon(allowReviveWait: false)
+                }
+            }
+        }
+    }
+
+    /// Called by AppDelegate when macOS 26 Tahoe skips `deactivateServer` on input source switch-away.
+    static func handleExternalInputSourceSwitchAway() {
+        if let ctrl = Self.activeController {
+            if ctrl.isComposingLocally, let client = ctrl.currentClient as? IMKTextInput {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+            }
+            ctrl.isComposingLocally = false
+            ctrl.currentPreedit = ""
+            ctrl.focusSynced = false
+            ctrl.tapModifierArmed = nil
+            ctrl.ctrlShiftChordArmed = false
+            ctrl.suppressSoloUntilEmpty = false
+            _ = ctrl.ipc.sendLine("BLUR\n", allowReviveWait: false)
+        }
+        Self.panel.hidePanel()
+    }
+
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         Self.activeController = self
         currentClient = sender as AnyObject
         isComposingLocally = false
         currentPreedit = ""
+        focusSynced = false
         tapModifierArmed = nil
         ctrlShiftChordArmed = false
         suppressSoloUntilEmpty = false
 
-        guard let client = sender as? IMKTextInput else { return }
-        let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
-        let winId = computeStableWindowId(client: client, appId: appId)
-        if ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
-            syncSecureMode(force: true, allowReviveWait: false)
-            syncThemeFromDaemon(allowReviveWait: false)
-        } else {
-            // Daemon is still cold-starting: never stall activateServer on main thread;
-            // wake daemon asynchronously and replay focus/theme as soon as it binds.
-            UnixIpcClient.warmUpDaemonInBackground { [weak self] in
-                guard let self = self, Self.activeController === self else { return }
-                _ = self.ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false)
-                self.syncSecureMode(force: true, allowReviveWait: false)
-                self.syncThemeFromDaemon(allowReviveWait: false)
+        if let client = (sender as? IMKTextInput) ?? (self.client() as? IMKTextInput) {
+            currentClient = client as AnyObject
+            syncClientFocus(client)
+        }
+    }
+
+    override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
+        super.setValue(value, forTag: tag, client: sender)
+        Self.activeController = self
+        if let client = (sender as? IMKTextInput) ?? (self.client() as? IMKTextInput) {
+            currentClient = client as AnyObject
+            if !focusSynced || tag == Int(kTextServiceInputModePropertyTag) {
+                syncClientFocus(client)
             }
         }
     }
@@ -305,12 +349,29 @@ final class AzPinyinController: IMKInputController {
         }
         isComposingLocally = false
         currentPreedit = ""
+        focusSynced = false
         tapModifierArmed = nil
         ctrlShiftChordArmed = false
         suppressSoloUntilEmpty = false
-        _ = ipc.sendLine("BLUR\n")
-        Self.panel.hidePanel()
+        // Guard against macOS IMKit out-of-order lifecycle (new controller activates before old
+        // controller deactivates): never send BLUR or hide panel if a newer controller is active.
+        if Self.activeController === self || Self.activeController == nil {
+            if Self.activeController === self {
+                Self.activeController = nil
+            }
+            _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
+            Self.panel.hidePanel()
+        }
         super.deactivateServer(sender)
+    }
+
+    override func inputControllerWillClose() {
+        if Self.activeController === self {
+            Self.activeController = nil
+            _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
+            Self.panel.hidePanel()
+        }
+        super.inputControllerWillClose()
     }
 
     override func commitComposition(_ sender: Any!) {
@@ -338,9 +399,12 @@ final class AzPinyinController: IMKInputController {
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
-        guard let event = event, let client = sender as? IMKTextInput else { return false }
+        guard let event = event, let client = (sender as? IMKTextInput) ?? (self.client() as? IMKTextInput) else { return false }
         Self.activeController = self
-        currentClient = sender as AnyObject
+        currentClient = client as AnyObject
+        if !focusSynced {
+            syncClientFocus(client)
+        }
 
         // Detect Ctrl+Shift chord and optional solo Shift/Ctrl tap cleanly via flagsChanged:
         // - Ignores CapsLock / NumPad / Fn flags so modifiers work even with CapsLock on
@@ -918,10 +982,41 @@ func wireUnesc(_ s: String) -> String {
     return out
 }
 
+final class AzPinyinAppDelegate: NSObject, NSApplicationDelegate {
+    private var tisObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let notifName = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
+        tisObserver = DistributedNotificationCenter.default().addObserver(
+            forName: notifName,
+            object: nil,
+            queue: .main
+        ) { _ in
+            guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+                  let raw = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID)
+            else {
+                return
+            }
+            let sid = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+            if !sid.hasPrefix("dev.azpinyin.inputmethod.AzPinyin") {
+                AzPinyinController.handleExternalInputSourceSwitchAway()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let obs = tisObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            tisObserver = nil
+        }
+    }
+}
+
 @main
 enum AzPinyinApp {
     /// Strong static retention is mandatory: under `-O`, a local `IMKServer` gets ARC-deallocated immediately!
     private static var server: IMKServer?
+    private static let appDelegate = AzPinyinAppDelegate()
 
     static func main() {
         signal(SIGPIPE, SIG_IGN)
@@ -973,12 +1068,14 @@ enum AzPinyinApp {
             exit(regStatus == noErr ? 0 : 1)
         }
 
+        let app = NSApplication.shared
+        app.delegate = Self.appDelegate
         Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
         UnixIpcClient.warmUpDaemonInBackground()
         DispatchQueue.main.async {
             AzPinyinController.warmUpPanel()
         }
-        NSApplication.shared.run()
+        app.run()
     }
 
     private static func tisStringProperty(_ src: TISInputSource, _ key: CFString) -> String? {

@@ -617,15 +617,48 @@ fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> 
     })
 }
 
+#[cfg(target_os = "macos")]
+fn macos_home_dir() -> Option<PathBuf> {
+    if let Ok(h) = env::var("HOME") {
+        if !h.is_empty() {
+            return Some(PathBuf::from(h));
+        }
+    }
+    use std::ffi::{c_char, CStr};
+    #[repr(C)]
+    struct Passwd {
+        pw_name: *const c_char,
+        pw_passwd: *const c_char,
+        pw_uid: u32,
+        pw_gid: u32,
+        pw_change: isize,
+        pw_class: *const c_char,
+        pw_gecos: *const c_char,
+        pw_dir: *const c_char,
+        pw_shell: *const c_char,
+        pw_expire: isize,
+    }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn getpwuid(uid: u32) -> *const Passwd;
+    }
+    unsafe {
+        let pw = getpwuid(getuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        CStr::from_ptr((*pw).pw_dir)
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
 fn macos_app_support_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        env::var("HOME").ok().map(|h| {
-            PathBuf::from(h)
-                .join("Library")
-                .join("Application Support")
-                .join("azpinyin")
-        })
+        macos_home_dir().map(|h| h.join("Library").join("Application Support").join("azpinyin"))
     }
     #[cfg(not(target_os = "macos"))]
     {

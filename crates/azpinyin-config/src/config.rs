@@ -198,22 +198,21 @@ impl AppConfig {
             auto_space_cn_en: self.auto_space_cn_en,
         };
 
-        engine.state_mgr.scope = self.state_scope;
-        engine.state_mgr.default_state = InputState {
+        let default_state = InputState {
             language: self.default_language,
             punctuation: self.default_punctuation,
             full_width: false,
             traditional: self.default_traditional,
         };
-        engine.state_mgr.app_rules.clear();
+        let mut normalized_rules = std::collections::HashMap::with_capacity(self.app_rules.len());
         for (app, mode) in &self.app_rules {
             let lang = if mode.eq_ignore_ascii_case("en") {
                 LanguageMode::English
             } else {
                 LanguageMode::Chinese
             };
-            engine.state_mgr.set_app_rule(
-                app,
+            normalized_rules.insert(
+                app.to_ascii_lowercase(),
                 InputState {
                     language: lang,
                     punctuation: self.default_punctuation,
@@ -222,6 +221,9 @@ impl AppConfig {
                 },
             );
         }
+        engine
+            .state_mgr
+            .apply_config_defaults(self.state_scope, default_state, normalized_rules);
 
         // Rebuild keymap cleanly from defaults + user bindings
         let mut km = Keymap::default();
