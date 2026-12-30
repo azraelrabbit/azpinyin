@@ -311,7 +311,15 @@ impl ITfSource_Impl for AzPinyinLangBarButton_Impl {
 }
 
 pub fn fetch_daemon_status(pipe: &mut PipeClient) -> Option<ModeStatus> {
-    match pipe.send(&DaemonRequest::GetStatus) {
+    parse_status_resp(pipe.send(&DaemonRequest::GetStatus))
+}
+
+pub fn fetch_daemon_status_fast(pipe: &mut PipeClient) -> Option<ModeStatus> {
+    parse_status_resp(pipe.send_fast(&DaemonRequest::GetStatus))
+}
+
+fn parse_status_resp(resp: Option<DaemonResponse>) -> Option<ModeStatus> {
+    match resp {
         Some(DaemonResponse::Status {
             chinese,
             chinese_punct,

@@ -265,6 +265,7 @@ Section "登录自动启动与崩溃保活（推荐）" SecStartup
   FileWriteUTF16LE $R0 '    <AllowStartOnDemand>true</AllowStartOnDemand>$\r$\n'
   FileWriteUTF16LE $R0 '    <Enabled>true</Enabled>$\r$\n'
   FileWriteUTF16LE $R0 '    <Hidden>false</Hidden>$\r$\n'
+  FileWriteUTF16LE $R0 '    <Priority>4</Priority>$\r$\n'
   FileWriteUTF16LE $R0 '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>$\r$\n'
   FileWriteUTF16LE $R0 '    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>$\r$\n'
   FileWriteUTF16LE $R0 '  </Settings>$\r$\n'
@@ -277,12 +278,12 @@ Section "登录自动启动与崩溃保活（推荐）" SecStartup
   Pop $1
   Delete "$TEMP\azpinyin-task.xml"
 
-  ${If} $0 == 0
-    ; 计划任务注册成功，清理旧版 HKCU\Run 避免重复启动
-    DeleteRegValue HKCU "${RUN_KEY}" "azpinyin"
-  ${Else}
-    DetailPrint "计划任务注册失败（返回码 $0），回退到当前用户启动项..."
-    WriteRegStr HKCU "${RUN_KEY}" "azpinyin" '"$INSTDIR\azpinyin-daemon.exe"'
+  ; 同时写入 HKLM\Run，由 explorer.exe 桌面加载瞬间立即拉起（比计划任务 LogonTrigger 早 3~8 秒）；
+  ; 计划任务继续提供崩溃自动重启保活，daemon 内置单实例互斥锁保证零重复进程。
+  WriteRegStr HKLM "${RUN_KEY}" "azpinyin" '"$INSTDIR\azpinyin-daemon.exe"'
+  DeleteRegValue HKCU "${RUN_KEY}" "azpinyin"
+  ${If} $0 != 0
+    DetailPrint "计划任务注册失败（返回码 $0），已启用系统登录启动项..."
   ${EndIf}
   ${EnableX64FSRedirection}
 SectionEnd
@@ -386,6 +387,7 @@ Section "Uninstall"
   nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /TN "\azpinyin\AzPinyinDaemon" /F'
   Pop $0
   Pop $1
+  DeleteRegValue HKLM "${RUN_KEY}" "azpinyin"
   DeleteRegValue HKCU "${RUN_KEY}" "azpinyin"
   DeleteRegKey HKLM "${UNINST_KEY}"
 

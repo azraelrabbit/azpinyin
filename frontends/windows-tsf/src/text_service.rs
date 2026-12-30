@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{implement, IUnknownImpl, Interface, Ref, BOOL};
 
 use crate::langbar::{
-    fetch_daemon_status, notify_langbar_sinks, AzPinyinLangBarButton, LangBarShared,
+    fetch_daemon_status_fast, notify_langbar_sinks, AzPinyinLangBarButton, LangBarShared,
 };
 use crate::pipe_client::PipeClient;
 use crate::{
@@ -230,8 +230,8 @@ impl AzPinyinTextService_Impl {
             inner.last_focus_change = Some(Instant::now());
             let _ = inner
                 .pipe
-                .send(&DaemonRequest::FocusChange { app_id, window_id: hwnd });
-            if let Some(st) = fetch_daemon_status(&mut inner.pipe) {
+                .send_fast(&DaemonRequest::FocusChange { app_id, window_id: hwnd });
+            if let Some(st) = fetch_daemon_status_fast(&mut inner.pipe) {
                 let target_conv = mode_status_to_conv_flags(st);
                 let sync_pair = if target_conv != inner.last_conv_value {
                     inner.last_conv_value = target_conv;
@@ -264,7 +264,7 @@ impl AzPinyinTextService_Impl {
     fn sync_langbar_status(&self) {
         let (sinks, conv_sync) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(st) = fetch_daemon_status(&mut inner.pipe) {
+            if let Some(st) = fetch_daemon_status_fast(&mut inner.pipe) {
                 let target_conv = mode_status_to_conv_flags(st);
                 let sync_pair = if target_conv != inner.last_conv_value {
                     inner.last_conv_value = target_conv;
@@ -288,7 +288,7 @@ impl AzPinyinTextService_Impl {
         let mut inner = self.inner.borrow_mut();
         if force || inner.last_secure_mode != is_secure {
             inner.last_secure_mode = is_secure;
-            let _ = inner.pipe.send(&DaemonRequest::SetSecureMode(is_secure));
+            let _ = inner.pipe.send_fast(&DaemonRequest::SetSecureMode(is_secure));
         }
     }
 }
@@ -361,7 +361,7 @@ impl ITfTextInputProcessor_Impl for AzPinyinTextService_Impl {
             }
         }
         let mut inner = self.inner.borrow_mut();
-        let _ = inner.pipe.send(&DaemonRequest::Blur);
+        let _ = inner.pipe.send_if_connected(&DaemonRequest::Blur);
         inner.pipe.disconnect();
         Ok(())
     }
@@ -397,7 +397,7 @@ impl ITfThreadMgrEventSink_Impl for AzPinyinTextService_Impl {
         inner.ctrl_shift_armed = false;
         inner.suppress_solo_until_empty = false;
         if pdimfocus.is_none() {
-            let _ = inner.pipe.send(&DaemonRequest::Blur);
+            let _ = inner.pipe.send_if_connected(&DaemonRequest::Blur);
             return Ok(());
         }
         let top_ctx = pdimfocus
@@ -432,7 +432,7 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
             inner.shift_tap_armed = None;
             inner.ctrl_shift_armed = false;
             inner.suppress_solo_until_empty = false;
-            let _ = inner.pipe.send(&DaemonRequest::Blur);
+            let _ = inner.pipe.send_if_connected(&DaemonRequest::Blur);
         }
         Ok(())
     }
@@ -716,7 +716,7 @@ impl ITfCompositionSink_Impl for AzPinyinTextService_Impl {
     ) -> windows_core::Result<()> {
         let mut inner = self.inner.borrow_mut();
         *inner.composition.borrow_mut() = None;
-        let _ = inner.pipe.send(&DaemonRequest::Blur);
+        let _ = inner.pipe.send_if_connected(&DaemonRequest::Blur);
         Ok(())
     }
 }
