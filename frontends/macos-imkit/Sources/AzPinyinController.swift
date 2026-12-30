@@ -252,6 +252,7 @@ final class AzPinyinController: IMKInputController {
 
     private var isComposingLocally = false
     private var currentPreedit = ""
+    private var lastAppId = ""
     private var focusSynced = false
     private var tapModifierArmed: UInt16? = nil
     private var tapModifierTime: TimeInterval = 0
@@ -270,6 +271,7 @@ final class AzPinyinController: IMKInputController {
 
     private func syncClientFocus(_ client: IMKTextInput) {
         let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
+        lastAppId = appId
         let winId = computeStableWindowId(client: client, appId: appId)
         if ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
             focusSynced = true
@@ -290,7 +292,8 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
-    /// Called by AppDelegate when macOS 26 Tahoe skips `deactivateServer` on input source switch-away.
+    /// Called by AppDelegate when macOS 26 Tahoe skips `deactivateServer` on input source switch-away
+    /// (e.g. pressing Ctrl+Space mid-composition to switch to ABC) or on app switch.
     static func handleExternalInputSourceSwitchAway() {
         if let ctrl = Self.activeController {
             if ctrl.isComposingLocally, let client = ctrl.currentClient as? IMKTextInput {
@@ -307,8 +310,20 @@ final class AzPinyinController: IMKInputController {
             ctrl.ctrlShiftChordArmed = false
             ctrl.suppressSoloUntilEmpty = false
             _ = ctrl.ipc.sendLine("BLUR\n", allowReviveWait: false)
+            Self.activeController = nil
         }
         Self.panel.hidePanel()
+    }
+
+    static func handleActiveApplicationChanged(newBundleId: String?) {
+        guard let ctrl = Self.activeController else {
+            Self.panel.hidePanel()
+            return
+        }
+        let nextId = (newBundleId ?? "").lowercased()
+        if !nextId.isEmpty && !ctrl.lastAppId.isEmpty && nextId != ctrl.lastAppId {
+            handleExternalInputSourceSwitchAway()
+        }
     }
 
     override func activateServer(_ sender: Any!) {
@@ -375,16 +390,19 @@ final class AzPinyinController: IMKInputController {
     }
 
     override func commitComposition(_ sender: Any!) {
-        guard isComposingLocally else { return }
+        guard isComposingLocally else {
+            Self.panel.hidePanel()
+            return
+        }
         let client = (sender as? IMKTextInput) ?? (currentClient as? IMKTextInput)
         if let client = client {
             let committed = dispatchKey(vkey: 0x0D, ch: "\r", mods: 0, pressed: true, client: client)
             if !committed && !currentPreedit.isEmpty {
                 client.insertText(currentPreedit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
-                _ = ipc.sendLine("BLUR\n")
+                _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
             }
         } else {
-            _ = ipc.sendLine("BLUR\n")
+            _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
         }
         isComposingLocally = false
         currentPreedit = ""
@@ -983,15 +1001,32 @@ func wireUnesc(_ s: String) -> String {
 }
 
 final class AzPinyinAppDelegate: NSObject, NSApplicationDelegate {
-    private var tisObserver: NSObjectProtocol?
+    private var appSwitchObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let notifName = Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)
-        tisObserver = DistributedNotificationCenter.default().addObserver(
-            forName: notifName,
+        // Must use `.deliverImmediately` because `AzPinyin.app` is `LSBackgroundOnly=true`;
+        // the default `.coalesce` behavior can delay or drop notifications when backgrounded.
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleInputSourceChanged(_:)),
+            name: notifName,
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            AzPinyinController.handleActiveApplicationChanged(newBundleId: app?.bundleIdentifier)
+        }
+    }
+
+    @objc private func handleInputSourceChanged(_ notification: Notification) {
+        let check = {
             guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
                   let raw = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID)
             else {
@@ -1002,12 +1037,18 @@ final class AzPinyinAppDelegate: NSObject, NSApplicationDelegate {
                 AzPinyinController.handleExternalInputSourceSwitchAway()
             }
         }
+        if Thread.isMainThread {
+            check()
+        } else {
+            DispatchQueue.main.async(execute: check)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let obs = tisObserver {
-            DistributedNotificationCenter.default().removeObserver(obs)
-            tisObserver = nil
+        DistributedNotificationCenter.default().removeObserver(self)
+        if let obs = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appSwitchObserver = nil
         }
     }
 }
