@@ -318,6 +318,10 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "log
     pkill -x AzPinyin 2>/dev/null || true
     launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" \
       killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
+    # 后台预热 AzPinyin.app（仅 -g，禁止 -j），避免首次切换出现 2-4 秒冷启动延迟
+    sleep 0.3
+    launchctl asuser "$CONSOLE_UID" sudo -H -u "$CONSOLE_USER" \
+      /usr/bin/open -g "$APP" >/dev/null 2>&1 || true
   fi
 fi
 exit 0

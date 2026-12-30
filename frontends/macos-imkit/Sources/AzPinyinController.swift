@@ -11,14 +11,25 @@ final class UnixIpcClient {
     private var fd: Int32 = -1
     private var readBuf: [UInt8] = []
     private let socketPath: String
+    private static let reviveLock = NSLock()
     private static var lastReviveTime: TimeInterval = 0
+    private static let warmupQueue = DispatchQueue(label: "dev.azpinyin.imkit.warmup", qos: .userInitiated)
 
     init() {
-        let user = ProcessInfo.processInfo.environment["USER"]
-            ?? ProcessInfo.processInfo.environment["LOGNAME"]
-            ?? "default"
-        let safe = user.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
-        self.socketPath = "/tmp/azpinyin-\(safe.isEmpty ? "default" : safe).sock"
+        self.socketPath = Self.resolveSocketPath()
+    }
+
+    private static func resolveSocketPath() -> String {
+        var user = ProcessInfo.processInfo.environment["USER"]
+        if user == nil || user!.isEmpty {
+            user = ProcessInfo.processInfo.environment["LOGNAME"]
+        }
+        if (user == nil || user!.isEmpty), let pw = getpwuid(getuid()), let cName = pw.pointee.pw_name {
+            user = String(cString: cName)
+        }
+        let raw = user ?? "default"
+        let safe = raw.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        return "/tmp/azpinyin-\(safe.isEmpty ? "default" : safe).sock"
     }
 
     deinit {
@@ -75,14 +86,18 @@ final class UnixIpcClient {
         return true
     }
 
-    /// Self-healing auto-revive if `azpinyin-daemon` was killed or LaunchAgent hasn't restarted yet.
-    /// Rate-limited to once every 3 seconds; supports both per-user and system-wide `.pkg` installs.
-    private func tryReviveDaemon() -> Bool {
+    /// Self-healing auto-revive if `azpinyin-daemon` was killed or LaunchAgent hasn't started yet.
+    /// Rate-limited to once every 2 seconds (thread-safe); supports both per-user and system `.pkg` installs.
+    @discardableResult
+    static func tryReviveDaemonIfNeeded() -> Bool {
+        reviveLock.lock()
         let now = ProcessInfo.processInfo.systemUptime
-        if now - Self.lastReviveTime < 3.0 {
+        if now - lastReviveTime < 2.0 {
+            reviveLock.unlock()
             return false
         }
-        Self.lastReviveTime = now
+        lastReviveTime = now
+        reviveLock.unlock()
 
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
@@ -104,6 +119,33 @@ final class UnixIpcClient {
             return true
         } catch {
             return false
+        }
+    }
+
+    /// Non-blocking background warmup called right after `IMKServer` initializes (and when a fast-path
+    /// call sees the daemon offline) so the daemon socket is ready before the first keystroke.
+    static func warmUpDaemonInBackground(onReady: (() -> Void)? = nil) {
+        warmupQueue.async {
+            let probe = UnixIpcClient()
+            if probe.sendLine("PING\n", allowReviveWait: false) != nil {
+                probe.disconnect()
+                if let cb = onReady {
+                    DispatchQueue.main.async(execute: cb)
+                }
+                return
+            }
+            _ = tryReviveDaemonIfNeeded()
+            for _ in 0..<75 {
+                usleep(20_000)
+                if probe.sendLine("PING\n", allowReviveWait: false) != nil {
+                    probe.disconnect()
+                    if let cb = onReady {
+                        DispatchQueue.main.async(execute: cb)
+                    }
+                    return
+                }
+            }
+            probe.disconnect()
         }
     }
 
@@ -144,13 +186,26 @@ final class UnixIpcClient {
         }
     }
 
-    func sendLine(_ line: String) -> String? {
+    func sendLine(_ line: String, allowReviveWait: Bool = true) -> String? {
         let data = Array(line.utf8)
         for attempt in 0..<2 {
             if !ensureConnected() {
-                if attempt == 0 && tryReviveDaemon() {
-                    usleep(50_000)
-                    if !ensureConnected() { return nil }
+                if !allowReviveWait {
+                    return nil
+                }
+                if attempt == 0 {
+                    _ = Self.tryReviveDaemonIfNeeded()
+                    // Poll briefly (up to 360ms in 15ms steps) so a cold-booting daemon connects
+                    // on the very first keystroke instead of giving up after a single 50ms sleep.
+                    var connected = false
+                    for _ in 0..<24 {
+                        usleep(15_000)
+                        if ensureConnected() {
+                            connected = true
+                            break
+                        }
+                    }
+                    if !connected { return nil }
                 } else {
                     return nil
                 }
@@ -187,7 +242,13 @@ final class AzPinyinController: IMKInputController {
     }()
 
     private static weak var activeController: AzPinyinController?
+    private static var cachedStatus = (chinese: true, chinesePunct: false, traditional: false, fullWidth: false)
+    private static var cachedThemeId = "fluent_dark"
     private weak var currentClient: AnyObject?
+
+    static func warmUpPanel() {
+        _ = Self.panel
+    }
 
     private var isComposingLocally = false
     private var currentPreedit = ""
@@ -198,11 +259,11 @@ final class AzPinyinController: IMKInputController {
     private var suppressSoloUntilEmpty = false
     private var lastSecureMode = false
 
-    private func syncSecureMode(force: Bool = false) {
+    private func syncSecureMode(force: Bool = false, allowReviveWait: Bool = true) {
         let isSecure = IsSecureEventInputEnabled()
         if force || isSecure != lastSecureMode {
             lastSecureMode = isSecure
-            _ = ipc.sendLine("SECURE\t\(isSecure ? 1 : 0)\n")
+            _ = ipc.sendLine("SECURE\t\(isSecure ? 1 : 0)\n", allowReviveWait: allowReviveWait)
         }
     }
 
@@ -219,9 +280,19 @@ final class AzPinyinController: IMKInputController {
         guard let client = sender as? IMKTextInput else { return }
         let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
         let winId = computeStableWindowId(client: client, appId: appId)
-        _ = ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n")
-        syncSecureMode(force: true)
-        syncThemeFromDaemon()
+        if ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
+            syncSecureMode(force: true, allowReviveWait: false)
+            syncThemeFromDaemon(allowReviveWait: false)
+        } else {
+            // Daemon is still cold-starting: never stall activateServer on main thread;
+            // wake daemon asynchronously and replay focus/theme as soon as it binds.
+            UnixIpcClient.warmUpDaemonInBackground { [weak self] in
+                guard let self = self, Self.activeController === self else { return }
+                _ = self.ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false)
+                self.syncSecureMode(force: true, allowReviveWait: false)
+                self.syncThemeFromDaemon(allowReviveWait: false)
+            }
+        }
     }
 
     override func deactivateServer(_ sender: Any!) {
@@ -687,24 +758,37 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
-    private func syncThemeFromDaemon() {
-        if let line = ipc.sendLine("GETTHEME\n") {
+    private func syncThemeFromDaemon(allowReviveWait: Bool = true) {
+        if let line = ipc.sendLine("GETTHEME\n", allowReviveWait: allowReviveWait) {
             Self.panel.applyThemeWireLine(line)
+            let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
+            if parts.count >= 2, parts[0] == "THEME" {
+                Self.cachedThemeId = wireUnesc(String(parts[1]))
+            }
         }
     }
 
     private func queryCurrentStatus() -> (chinese: Bool, chinesePunct: Bool, traditional: Bool, fullWidth: Bool) {
-        guard let line = ipc.sendLine("GETSTATUS\n") else { return (true, false, false, false) }
+        guard let line = ipc.sendLine("GETSTATUS\n", allowReviveWait: false) else {
+            UnixIpcClient.warmUpDaemonInBackground()
+            return Self.cachedStatus
+        }
         let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
-        guard parts.count >= 5, parts[0] == "STATUS" else { return (true, false, false, false) }
-        return (parts[1] == "1", parts[2] == "1", parts[3] == "1", parts[4] == "1")
+        guard parts.count >= 5, parts[0] == "STATUS" else { return Self.cachedStatus }
+        let st = (parts[1] == "1", parts[2] == "1", parts[3] == "1", parts[4] == "1")
+        Self.cachedStatus = st
+        return st
     }
 
     private func queryCurrentThemeId() -> String {
-        guard let line = ipc.sendLine("GETTHEME\n") else { return "fluent_dark" }
+        guard let line = ipc.sendLine("GETTHEME\n", allowReviveWait: false) else {
+            return Self.cachedThemeId
+        }
         let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts[0] == "THEME" else { return "fluent_dark" }
-        return wireUnesc(String(parts[1]))
+        guard parts.count >= 2, parts[0] == "THEME" else { return Self.cachedThemeId }
+        let id = wireUnesc(String(parts[1]))
+        Self.cachedThemeId = id
+        return id
     }
 
     private func queryAnchorRect(client: IMKTextInput) -> NSRect {
@@ -890,6 +974,10 @@ enum AzPinyinApp {
         }
 
         Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
+        UnixIpcClient.warmUpDaemonInBackground()
+        DispatchQueue.main.async {
+            AzPinyinController.warmUpPanel()
+        }
         NSApplication.shared.run()
     }
 

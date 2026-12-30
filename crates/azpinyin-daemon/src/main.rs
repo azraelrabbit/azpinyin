@@ -1327,6 +1327,45 @@ mod unix_ipc {
         }
     }
 
+    /// Pre-warm `AzPinyin.app` in the background right at login (macOS LaunchAgent startup) so
+    /// Gatekeeper/amfid scan, dyld closure, and `IMKServer` registration complete before the user
+    /// ever switches to azpinyin — eliminating the 2–4s first-switch freeze after login/reboot.
+    /// Note: strictly uses `open -g` (background) and NEVER `-j` (`--hide`), which would suppress
+    /// the candidate NSPanel.
+    #[cfg(target_os = "macos")]
+    fn prewarm_macos_imkit() {
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let already_running = Command::new("/usr/bin/pgrep")
+            .args(["-x", "AzPinyin"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if already_running {
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                candidates.push(PathBuf::from(home).join("Library/Input Methods/AzPinyin.app"));
+            }
+        }
+        candidates.push(PathBuf::from("/Library/Input Methods/AzPinyin.app"));
+
+        if let Some(app_path) = candidates.into_iter().find(|p| p.is_dir()) {
+            let _ = Command::new("/usr/bin/open")
+                .arg("-g")
+                .arg(&app_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+
     pub fn run_unix_socket_server(state: Arc<Mutex<DaemonState>>) {
         install_signal_handlers();
 
@@ -1336,6 +1375,11 @@ mod unix_ipc {
         let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
         let _ = listener.set_nonblocking(true);
         println!("[daemon] Ready on Unix Domain Socket {sock_path} (mode 0600)");
+
+        #[cfg(target_os = "macos")]
+        {
+            thread::spawn(prewarm_macos_imkit);
+        }
 
         while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
             match listener.accept() {

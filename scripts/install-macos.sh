@@ -223,6 +223,8 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null || launchctl load -
 "$APP_DIR/Contents/MacOS/AzPinyin" --register --enable >/dev/null 2>&1 || true
 pkill -x AzPinyin 2>/dev/null || true
 killall TextInputMenuAgent TextInputSwitcher >/dev/null 2>&1 || true
+sleep 0.3
+/usr/bin/open -g "$APP_DIR" >/dev/null 2>&1 || true
 
 echo ""
 echo "安装完成！"

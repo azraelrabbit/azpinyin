@@ -17,10 +17,42 @@ pub fn unix_lock_path() -> String {
     format!("/tmp/azpinyin-{}.lock", safe_unix_user())
 }
 
+#[cfg(unix)]
+fn unix_pw_username() -> Option<String> {
+    use std::ffi::{c_char, CStr};
+
+    #[repr(C)]
+    struct PasswdHead {
+        pw_name: *const c_char,
+    }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn getpwuid(uid: u32) -> *const PasswdHead;
+    }
+    unsafe {
+        let pw = getpwuid(getuid());
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        CStr::from_ptr((*pw).pw_name)
+            .to_str()
+            .ok()
+            .map(|s| s.to_string())
+    }
+}
+
 fn safe_unix_user() -> String {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "default".to_string());
+    let env_user = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()));
+    #[cfg(unix)]
+    let user = env_user
+        .or_else(unix_pw_username)
+        .unwrap_or_else(|| "default".to_string());
+    #[cfg(not(unix))]
+    let user = env_user.unwrap_or_else(|| "default".to_string());
+
     let safe_user: String = user
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
