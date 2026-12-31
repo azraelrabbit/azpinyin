@@ -148,6 +148,9 @@ fn main() {
         }
     }
 
+    if !include_seed {
+        lex.calibrate_single_char_weights();
+    }
     lex.finalize();
 
     for path in &bigram_files {

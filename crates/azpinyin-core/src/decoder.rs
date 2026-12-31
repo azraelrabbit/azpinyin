@@ -342,12 +342,18 @@ pub fn decode_cached(
 
     // 1b. Expose additional direct full-span matches (e.g. jianpin "nb" / full single word) beyond BEAM_WIDTH
     //     so users can page through all high-frequency candidates (like "牛逼" under "nb").
-    let mut full_spans: Vec<&WordSpan> = spans_from[0]
+    //     Apply the exact same external-context collocation lift used by `expand_span_into_beam`
+    //     so `beams[best_end]` and `full_spans` always share an identical score scale.
+    let mut full_spans: Vec<(&WordSpan, f32)> = spans_from[0]
         .iter()
         .filter(|s| s.next_pos == n && !s.is_english)
+        .map(|s| {
+            let ext_lift = external_context_lift(prev_ctx_str, s, gram, active_user);
+            (s, s.base_score + ext_lift)
+        })
         .collect();
-    full_spans.sort_by(|a, b| b.base_score.total_cmp(&a.base_score));
-    for span in full_spans {
+    full_spans.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (span, score) in full_spans {
         if candidates.len() >= MAX_CANDIDATES {
             break;
         }
@@ -356,7 +362,7 @@ pub fn decode_cached(
                 text: span.text.clone(),
                 pinyin: span.pinyin.clone(),
                 consumed_bytes: n,
-                score: span.base_score,
+                score,
                 is_full_match: true,
                 is_english: false,
                 comment: None,
@@ -439,9 +445,6 @@ pub fn decode_cached(
             .cmp(&a.next_pos)
             .then_with(|| b.base_score.total_cmp(&a.base_score))
     });
-    let has_common_prefix_spans = prefix_spans
-        .iter()
-        .any(|s| s.next_pos < n && !s.is_english && s.base_score > -6.5);
     for span in prefix_spans {
         if candidates.len() >= MAX_CANDIDATES {
             break;
@@ -459,34 +462,35 @@ pub fn decode_cached(
         }
     }
 
-    // Tiered final sort:
-    // - Tier 3: Top-1 & common full matches (real modern words / collocated sentences / exact English)
-    // - Tier 2: Common prefix words/chars (when Top-1 is a common multi-syllable word, keeps slots 2-5
-    //           clean instead of surfacing ultra-rare encyclopedic/chemistry homophones like `烯酮`/`津田`)
-    // - Tier 1: Ultra-rare full matches (still reachable on Page 2+ when paging!)
-    // - Tier 0: Remaining partial prefix candidates
-    let best_full_cn_score = candidates
-        .iter()
-        .filter(|c| c.is_full_match && !c.is_english)
-        .map(|c| c.score)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let demote_ultra_rare = has_common_prefix_spans && best_full_cn_score > -6.5;
+    // Collect valid syllable boundaries from the top segmentation (`preedit`, e.g. `huo'zhe` -> {3})
+    // so on-boundary prefix candidates (`或`/`活`/`火` at byte 3) always precede off-boundary
+    // sub-syllable prefixes (`户`/`胡` at byte 2).
+    let mut top_boundaries: HashSet<usize> = HashSet::new();
+    if best_end > 0 {
+        let mut cursor = 0usize;
+        for seg in preedit.split('\'') {
+            let next_c = cursor + seg.len();
+            if next_c < n {
+                top_boundaries.insert(next_c);
+                // Also account for explicit apostrophe separators in raw input
+                let with_apos = crate::lattice::skip_apostrophes(&lattice.raw, next_c);
+                if with_apos < n {
+                    top_boundaries.insert(with_apos);
+                }
+            }
+            cursor = crate::lattice::skip_apostrophes(&lattice.raw, next_c);
+        }
+    }
 
+    // Clean, intuitive IME candidate ordering (consistent with Rime / Fcitx5 / Microsoft Pinyin):
+    // - Tier 2: ALL full-match candidates covering the entire input (sorted strictly by score desc)
+    // - Tier 1: On-boundary partial prefixes (e.g. `huo` -> `或/活/火` for `huo'zhe`, `de'li'xi` for `delixidianqi`)
+    // - Tier 0: Off-boundary partial prefixes (e.g. `hu` -> `户/胡` under `huo'zhe`)
     let rank_tier = |c: &Candidate| -> u8 {
         if c.is_full_match {
-            if demote_ultra_rare
-                && !c.is_english
-                && c.comment.is_none()
-                && c.score < -7.8
-                && c.score < best_full_cn_score - 3.4
-            {
-                1
-            } else {
-                3
-            }
-        } else if demote_ultra_rare && !c.is_english && c.score > -16.2 {
-            // Note: prefix candidates have `-10.0` offset applied above, so `> -16.2` == `base_score > -6.2`
             2
+        } else if top_boundaries.is_empty() || top_boundaries.contains(&c.consumed_bytes) {
+            1
         } else {
             0
         }
@@ -534,6 +538,30 @@ pub fn decode_cached(
     }
 }
 
+/// Relative collocation lift (`>= 0.0`) from already-committed external text before the caret.
+/// Never penalizes a fresh word when the preceding text in the editor happens to be unrelated
+/// (e.g. typing `huozhe` after `换`), while still boosting genuine cross-commit collocations.
+fn external_context_lift(
+    prev_ctx: &str,
+    span: &WordSpan,
+    gram: Option<&GramModel>,
+    active_user: &UserDict,
+) -> f32 {
+    if prev_ctx.is_empty() || span.is_english {
+        return 0.0;
+    }
+    let mut lift = 0.0f32;
+    if let Some(gm) = gram {
+        let floor = gm.non_collocation_score();
+        let sc = gm.transition_score(prev_ctx, &span.text, false);
+        if sc > floor + 0.05 {
+            lift += (sc - floor) * 0.45;
+        }
+    }
+    lift += active_user.bigram_bonus(prev_ctx, &span.text) * 0.6;
+    lift.min(1.4)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_span_into_beam(
     current_paths: &[BeamPath],
@@ -552,54 +580,47 @@ fn expand_span_into_beam(
         }
         let mut gram_score = 0.0f32;
         let mut gram_non_colloc = false;
-        let cn_en_boundary = !path.text.is_empty() && (path.last_is_english || span.is_english);
-        if let Some(gm) = gram {
-            if cn_en_boundary {
-                // Chinese .gram has no CN<->EN collocations; apply a neutral inter-word transition cost
-                // so mixed sentences (`用 Rust 写`, `提交到 GitHub`, `修复这个 bug`) are not penalized as non-collocations.
-                gram_score = -1.2;
-            } else if !span.is_english {
-                let ctx = if path.text.is_empty() {
-                    path.last_text.as_str()
+        let transition = if path.text.is_empty() {
+            // Opening word of the current composition: apply non-negative external-context lift only
+            // so unrelated preceding editor text never shifts beam scores below `full_spans`.
+            external_context_lift(&path.last_text, span, gram, active_user)
+        } else {
+            let cn_en_boundary = path.last_is_english || span.is_english;
+            if let Some(gm) = gram {
+                if cn_en_boundary {
+                    gram_score = -1.2;
                 } else {
-                    path.text.as_str()
-                };
-                if !ctx.is_empty() {
                     let is_rear = span.next_pos == n;
-                    gram_score = gm.transition_score(ctx, &span.text, is_rear);
+                    gram_score = gm.transition_score(&path.text, &span.text, is_rear);
                     gram_non_colloc = gram_score <= gm.non_collocation_score() + 0.01;
                 }
             }
-        }
-        let mut user_bg = 0.0f32;
-        if !path.last_text.is_empty() {
-            user_bg = active_user.bigram_bonus(&path.last_text, &span.text);
-        }
-        let join_pen = if gram.is_none()
-            && !path.text.is_empty()
-            && !path.last_is_english
-            && !span.is_english
-            && lex_bg <= 0.0
-            && user_bg <= 0.0
-        {
-            // Fallback word-join penalty when no `.gram` model is loaded (mirrors Rime's `kPenalty` principle)
-            -2.2
-        } else {
-            0.0
-        };
-        let transition = if gram.is_some() && !path.text.is_empty() {
-            // Preserve true Octagram collocation strength (up to +0.65 log10) while keeping
-            // net step cost (`span.base_score + transition`) strictly negative.
-            (lex_bg + gram_score + user_bg).min(0.65)
-        } else {
-            (lex_bg + gram_score + user_bg + join_pen).min(0.65)
+            let user_bg = if !path.last_text.is_empty() {
+                active_user.bigram_bonus(&path.last_text, &span.text)
+            } else {
+                0.0
+            };
+            let join_pen = if gram.is_none()
+                && !path.last_is_english
+                && !span.is_english
+                && lex_bg <= 0.0
+                && user_bg <= 0.0
+            {
+                -2.2
+            } else {
+                0.0
+            };
+            if gram.is_some() {
+                (lex_bg + gram_score + user_bg).min(0.65)
+            } else {
+                (lex_bg + gram_score + user_bg + join_pen).min(0.65)
+            }
         };
         let is_uncollocated_join = !path.text.is_empty()
             && !path.last_is_english
             && !span.is_english
             && gram_non_colloc
-            && lex_bg <= 0.0
-            && user_bg <= 0.0;
+            && lex_bg <= 0.0;
 
         let new_score = path.score + span.base_score + transition;
         let mut new_text = path.text.clone();
@@ -1198,5 +1219,30 @@ mod tests {
         user.record_commit("电气", "dian'qi", None, now + 1);
         let r4 = decode("dianqi", &lex, None, &user, &cfg, None, now + 2);
         assert_eq!(r4.candidates[0].text, "电气");
+    }
+
+    #[test]
+    fn full_match_words_always_precede_single_char_prefixes_even_with_external_context() {
+        let mut lex = Lexicon::new();
+        lex.add_word("或者", "huo'zhe", Lexicon::freq_to_weight(2e6), false);
+        lex.add_word("活着", "huo'zhe", Lexicon::freq_to_weight(5e4), false);
+        lex.add_word("和着", "huo'zhe", Lexicon::freq_to_weight(3e3), false);
+        lex.add_word("火者", "huo'zhe", Lexicon::freq_to_weight(2e3), false);
+        lex.add_word("或", "huo", Lexicon::freq_to_weight(6e5), false);
+        lex.add_word("活", "huo", Lexicon::freq_to_weight(4e5), false);
+        lex.add_word("户", "hu", Lexicon::freq_to_weight(1e6), false);
+        lex.add_word("胡", "hu", Lexicon::freq_to_weight(9e5), false);
+        lex.finalize();
+
+        let user = UserDict::new();
+        let cfg = DecoderConfig::default();
+        let res = decode("huozhe", &lex, None, &user, &cfg, Some("换"), 100);
+        let texts: Vec<&str> = res.candidates.iter().take(7).map(|c| c.text.as_str()).collect();
+        // All 4 full-match 2-char words must appear BEFORE any single-char prefix (`或`, `活`, `户`, `胡`)
+        assert_eq!(&texts[..4], &["或者", "活着", "和着", "火者"]);
+        // On-boundary prefix `huo` (`或`/`活`) must precede off-boundary `hu` (`户`/`胡`)
+        let pos_huo = res.candidates.iter().position(|c| c.text == "或").unwrap();
+        let pos_hu = res.candidates.iter().position(|c| c.text == "户").unwrap();
+        assert!(pos_huo < pos_hu, "on-boundary `或` must precede off-boundary `户`");
     }
 }

@@ -300,6 +300,72 @@ impl Lexicon {
         }
     }
 
+    /// Calibrate single-character Chinese weights by geometrically blending standalone character
+    /// frequency (`zi.dict.yaml`) with character-in-word corpus frequency aggregated across all
+    /// multi-character words (`jichu.dict.yaml`).
+    /// Fixes standalone-token skew in Wanxiang `zi.dict.yaml` (e.g. `壹`/`拾`/`玖`/`舅` outranking
+    /// `意`/`实`/`世`/`久`/`酒`/`旧`/`货`) while keeping single-char weights strictly controlled
+    /// so multi-character words are never shattered during Viterbi decoding.
+    pub fn calibrate_single_char_weights(&mut self) {
+        let owned = self.owned_mut();
+        // 1. Aggregate total corpus frequency for each `(char, syllable)` across multi-char Chinese words
+        let mut in_word_freq: HashMap<(char, String), f64> = HashMap::with_capacity(16_384);
+        for w in &owned.words {
+            if w.is_english || w.pinyin.is_empty() {
+                continue;
+            }
+            let chars: Vec<char> = w.text.chars().collect();
+            if chars.len() < 2 {
+                continue;
+            }
+            let syls: Vec<&str> = w.pinyin.split('\'').collect();
+            if chars.len() != syls.len() {
+                continue;
+            }
+            let freq = 10.0f64.powf((w.weight as f64) + 10.0);
+            for (ch, syl) in chars.into_iter().zip(syls.into_iter()) {
+                *in_word_freq
+                    .entry((ch, syl.to_string()))
+                    .or_insert(0.0) += freq;
+            }
+        }
+        if in_word_freq.is_empty() {
+            return;
+        }
+
+        // 2. First find the maximum standalone `zi_freq` per `(char, syllable)` (since multi-tone
+        //    entries like `啊 a 759839` and `啊 ā 11024` normalize to the same toneless key before finalize)
+        let mut max_zi_freq: HashMap<(char, String), f64> = HashMap::with_capacity(16_384);
+        for w in &owned.words {
+            if w.is_english || w.pinyin.is_empty() || w.text.chars().count() != 1 || w.pinyin.contains('\'') {
+                continue;
+            }
+            let ch = w.text.chars().next().unwrap();
+            let freq = 10.0f64.powf((w.weight as f64) + 10.0);
+            let slot = max_zi_freq.entry((ch, w.pinyin.clone())).or_insert(0.0);
+            if freq > *slot {
+                *slot = freq;
+            }
+        }
+
+        // 3. Re-weight single-character Chinese entries via geometric blend:
+        //    calibrated = zi_freq^0.38 * (in_word_freq + 10)^0.62 * 0.35
+        //    - Common daily chars (`一`/`意`/`实`/`世`/`久`/`酒`/`旧`/`货`) rise cleanly to the top
+        //    - Rare/financial standalone outliers (`壹`/`拾`/`玖`/`舅`) drop naturally behind them
+        //    - Scale factor 0.35 + cap `<= -2.2` preserves multi-char word cohesion in Viterbi
+        for w in &mut owned.words {
+            if w.is_english || w.pinyin.is_empty() || w.text.chars().count() != 1 || w.pinyin.contains('\'') {
+                continue;
+            }
+            let ch = w.text.chars().next().unwrap();
+            let key = (ch, w.pinyin.clone());
+            let zi_f = max_zi_freq.get(&key).copied().unwrap_or(1.0).max(1.0);
+            let word_f = in_word_freq.get(&key).copied().unwrap_or(0.0);
+            let blended = zi_f.powf(0.38) * (word_f + 10.0).powf(0.62) * 0.35;
+            w.weight = Self::freq_to_weight(blended).min(-2.2);
+        }
+    }
+
     /// Deduplicate, sort words by descending weight, and rebuild compact sorted indices.
     pub fn finalize(&mut self) {
         let owned = self.owned_mut();
