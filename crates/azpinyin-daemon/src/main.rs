@@ -1129,7 +1129,7 @@ fn run_windows_ui_loop(
     let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ctrl_space_ll_hook), None, 0) }.ok();
 
     println!(
-        "[daemon] Ready on Named Pipe {} (Direct2D UI + System Tray + Ctrl+Space hook active)",
+        "[daemon] Ready on Named Pipe {} (Direct2D UI + Taskbar Menu Host + Ctrl+Space hook active)",
         azpinyin_proto::WINDOWS_PIPE_NAME
     );
 

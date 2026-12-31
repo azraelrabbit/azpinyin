@@ -64,6 +64,12 @@ pub fn is_valid_syllable(raw: &str) -> bool {
     syllable_set().contains(norm.as_str())
 }
 
+/// Rare nasal interjection syllables that should only be treated as full syllables
+/// when standalone or explicitly delimited by `'`, never carved out mid-word (e.g. `n` in `yuansheng`).
+pub fn is_standalone_only_syllable(raw: &str) -> bool {
+    matches!(raw, "m" | "n" | "ng" | "hm" | "hng")
+}
+
 /// Returns `true` if `raw` can be completely segmented into valid full Mandarin pinyin syllables
 /// (e.g. `"women"` -> `wo + men`, `"she"` -> `she`, `"long"` -> `long`, `"ai"` -> `ai`),
 /// and `false` for unmistakably English words (`"rust"`, `"vscode"`, `"bug"`, `"github"`, `"gpui"`).
@@ -71,6 +77,9 @@ pub fn can_be_pure_pinyin(raw: &str) -> bool {
     let s = raw.to_ascii_lowercase();
     let n = s.len();
     if n == 0 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if is_standalone_only_syllable(&s) {
         return false;
     }
     let mut dp = vec![false; n + 1];
@@ -81,7 +90,8 @@ pub fn can_be_pure_pinyin(raw: &str) -> bool {
         }
         let max_end = (i + 6).min(n);
         for j in (i + 1)..=max_end {
-            if is_valid_syllable(&s[i..j]) {
+            let sub = &s[i..j];
+            if !is_standalone_only_syllable(sub) && is_valid_syllable(sub) {
                 dp[j] = true;
             }
         }

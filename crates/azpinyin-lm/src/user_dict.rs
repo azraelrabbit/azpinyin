@@ -39,14 +39,14 @@ fn is_cjk_ideograph(c: char) -> bool {
 }
 
 /// Only pure CJK phrases whose character count strictly matches the syllable count in `norm_py`
-/// (and `<= 16` chars) may enter or load into the self-learning dictionary.
-/// Prevents mixed CN+EN / gibberish strings (e.g. `o -> 哦 paw`) from polluting pinyin keys.
+/// (and `<= 7` chars, matching Wanxiang `max_word_length: 7`) may enter or load into the self-learning dictionary.
+/// Prevents mixed CN+EN, gibberish strings, and giant whole-sentence dumps from polluting pinyin keys.
 pub fn is_valid_learned_phrase(text: &str, norm_py: &str) -> bool {
     if text.is_empty() || norm_py.is_empty() {
         return false;
     }
     let char_count = text.chars().count();
-    if char_count == 0 || char_count > 16 {
+    if char_count == 0 || char_count > 7 {
         return false;
     }
     if !text.chars().all(is_cjk_ideograph) {
@@ -58,7 +58,7 @@ pub fn is_valid_learned_phrase(text: &str, norm_py: &str) -> bool {
 
 fn is_valid_bigram_token(text: &str) -> bool {
     let char_count = text.chars().count();
-    char_count > 0 && char_count <= 16 && text.chars().all(is_cjk_ideograph)
+    char_count > 0 && char_count <= 6 && text.chars().all(is_cjk_ideograph)
 }
 
 impl UserDict {
@@ -197,17 +197,70 @@ impl UserDict {
             .unwrap_or(&[])
     }
 
-    /// Compute additive user preference bonus (frequency + recency).
+    /// Compute bounded user preference boost (frequency + recency).
+    /// Strictly saturated so high-frequency function words (`的`/`了`/`是`/`和`/`我`) committed
+    /// hundreds of times can never explode or break the negative log-probability Viterbi invariant.
     pub fn phrase_bonus(&self, entry: &UserEntry, now_ts: u64) -> f32 {
-        let freq_boost = (entry.count as f32 + 1.0).log2() * 1.15;
         let age_hours = now_ts.saturating_sub(entry.last_used_ts) as f32 / 3600.0;
-        let recency_boost = 0.8 / (1.0 + age_hours / 48.0);
-        1.2 + freq_boost + recency_boost
+        let recency = 1.0 / (1.0 + age_hours / 72.0);
+        let freq_term = (entry.count as f32).ln_1p() * 0.45;
+        (0.30 + freq_term + 0.35 * recency).min(2.20)
+    }
+
+    /// Adjust a known system dictionary word's strictly negative log10 weight using user history.
+    /// - Strictly negative (`<= -1.5` for single chars, `<= -0.8` for multi-char words) so splitting
+    ///   a real phrase into single characters can never gain a positive Viterbi reward.
+    /// - Capped near `top_sys_weight` of the same pinyin key so already-#1 function chars (`的`/`是`/`和`)
+    ///   do not inflate above multi-char words (`德力西`/`城市`/`合同`), while user-preferred homophones
+    ///   (`她` vs `他`, `电气` vs `电器`) still rise cleanly to #1.
+    pub fn known_word_weight(
+        &self,
+        sys_weight: f32,
+        top_sys_weight: f32,
+        entry: &UserEntry,
+        syl_count: usize,
+        now_ts: u64,
+    ) -> f32 {
+        let bonus = self.phrase_bonus(entry, now_ts);
+        if syl_count <= 1 {
+            let single_boost = (bonus * 0.45).min(0.95);
+            let cap = (top_sys_weight + 0.15).min(-1.5);
+            (sys_weight + single_boost).min(cap).max(sys_weight)
+        } else {
+            let cap = (top_sys_weight + 0.45).min(-0.8);
+            (sys_weight + bonus).min(cap).max(sys_weight)
+        }
+    }
+
+    /// Score an out-of-vocabulary user-learned phrase (not present in system lexicon).
+    /// Keeps 1-off accidental 2-char typos below common system words while letting newly learned
+    /// multi-char proper nouns (e.g. `德力西电气`, `阿兹拼音`) win cleanly and remain strictly negative.
+    pub fn oov_phrase_weight(
+        &self,
+        top_sys_weight: Option<f32>,
+        entry: &UserEntry,
+        syl_count: usize,
+        now_ts: u64,
+    ) -> f32 {
+        let bonus = self.phrase_bonus(entry, now_ts);
+        let base = match syl_count {
+            0 | 1 => -6.4,
+            2 if entry.count <= 1 => -5.8,
+            2 => -4.6,
+            _ => -5.0,
+        };
+        let raw = base + bonus;
+        let ceiling = match top_sys_weight {
+            Some(top_w) if entry.count <= 1 => (top_w - 0.35).min(-1.8),
+            Some(top_w) => (top_w + 0.35).min(-1.2),
+            None => -1.2,
+        };
+        raw.min(ceiling)
     }
 
     pub fn bigram_bonus(&self, prev: &str, next: &str) -> f32 {
         match self.bigrams.get(&(prev.to_string(), next.to_string())) {
-            Some(&c) if c > 0 => 0.7 + (c as f32).log2() * 0.6,
+            Some(&c) if c > 0 => (0.40 + (c as f32).ln() * 0.25).min(1.05),
             _ => 0.0,
         }
     }

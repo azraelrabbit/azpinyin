@@ -23,11 +23,10 @@ on:
       dict_profile:
         description: "Dictionary source profile for azpinyin.azdict"
         required: true
-        default: "tiered-rime-ice-wanxiang"
+        default: "wanxiang-native"
         type: choice
         options:
-          - tiered-rime-ice-wanxiang
-          - wanxiang-cc-by-only
+          - wanxiang-native
       include_gram:
         description: "Bundle 366 MB Wanxiang .gram inside installers (full offline package)"
         required: false
@@ -120,7 +119,7 @@ jobs:
       - name: Fetch upstream dictionaries & compile azpinyin.azdict
         shell: bash
         run: |
-          mkdir -p data/raw/wanxiang data/raw/rime-ice
+          mkdir -p data/raw/wanxiang
           git clone --depth 1 https://github.com/amzxyz/rime-wanxiang-data.git data/raw/wanxiang/repo
           # Locate Wanxiang dicts directory (handles repo root `dicts/` or nested `dicts/dicts/`)
           WX_DIR="$(find data/raw/wanxiang/repo -name 'jichu.dict.yaml' -printf '%h\n' | head -n1)"
@@ -129,30 +128,17 @@ jobs:
             exit 1
           fi
 
-          PROFILE="${{ inputs.dict_profile || 'tiered-rime-ice-wanxiang' }}"
-          if [[ "$PROFILE" == "wanxiang-cc-by-only" ]]; then
-            echo "Building 100% CC BY 4.0 dictionary (Wanxiang only)..."
-            ./target/release/azpinyin-dict-builder --seed \
-              --rime "$WX_DIR/zi.dict.yaml@1.0" \
-              --rime "$WX_DIR/jichu.dict.yaml@1.0" \
-              --rime "$WX_DIR/duoyin.dict.yaml@0.8" \
-              --en "$WX_DIR/en.dict.yaml" \
-              --out data/azpinyin.azdict
-          else
-            echo "Building tiered dictionary (rime-ice core + Wanxiang tail)..."
-            git clone --depth 1 https://github.com/iDvel/rime-ice.git data/raw/rime-ice
-            ./target/release/azpinyin-dict-builder --seed \
-              --rime data/raw/rime-ice/cn_dicts/8105.dict.yaml@1.0 \
-              --rime data/raw/rime-ice/cn_dicts/base.dict.yaml@1.0 \
-              --rime data/raw/rime-ice/cn_dicts/ext.dict.yaml@0.6 \
-              --rime data/raw/rime-ice/cn_dicts/41448.dict.yaml@0.01 \
-              --rime "$WX_DIR/duoyin.dict.yaml@0.4" \
-              --rime "$WX_DIR/jichu.dict.yaml@0.015" \
-              --en "$WX_DIR/en.dict.yaml" \
-              --en data/raw/rime-ice/en_dicts/en.dict.yaml \
-              --en data/raw/rime-ice/en_dicts/en_ext.dict.yaml \
-              --out data/azpinyin.azdict
-          fi
+          echo "Building 100% CC BY 4.0 Wanxiang native dictionary (official wanxiang.dict.yaml tables + dev EN)..."
+          ./target/release/azpinyin-dict-builder --seed-en \
+            --rime "$WX_DIR/zi.dict.yaml@1.0" \
+            --rime "$WX_DIR/jichu.dict.yaml@1.0" \
+            --rime "$WX_DIR/duoyin.dict.yaml@1.0" \
+            --rime "$WX_DIR/cuoyin.dict.yaml@0.5" \
+            --rime "$WX_DIR/diming.dict.yaml@1.0" \
+            --rime "$WX_DIR/mingren.dict.yaml@0.8" \
+            --rime "$WX_DIR/yiren.dict.yaml@0.6" \
+            --en "$WX_DIR/en.dict.yaml" \
+            --out data/azpinyin.azdict
 
           if [[ "${{ steps.meta.outputs.include_gram }}" == "true" ]]; then
             echo "Downloading Wanxiang LTS .gram (CC BY 4.0)..."

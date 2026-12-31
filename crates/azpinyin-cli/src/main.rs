@@ -13,6 +13,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut dict_path: Option<PathBuf> = None;
     let mut gram_path: Option<PathBuf> = None;
+    let mut user_dict_path: Option<PathBuf> = None;
     let mut run_bench = false;
     let mut run_real_bench = false;
 
@@ -26,6 +27,10 @@ fn main() {
             "--gram" if i + 1 < args.len() => {
                 i += 1;
                 gram_path = Some(PathBuf::from(&args[i]));
+            }
+            "--user-dict" if i + 1 < args.len() => {
+                i += 1;
+                user_dict_path = Some(PathBuf::from(&args[i]));
             }
             "--bench" => run_bench = true,
             "--real-bench" => run_real_bench = true,
@@ -62,8 +67,21 @@ fn main() {
         gm
     });
 
+    let user_dict = match user_dict_path {
+        Some(p) => {
+            let ud = UserDict::load_tsv(&p).expect("failed to load user_dict.tsv");
+            println!(
+                "Loaded user_dict {} ({} phrases)",
+                p.display(),
+                ud.list_entries().len()
+            );
+            ud
+        }
+        None => UserDict::new(),
+    };
+
     if run_real_bench {
-        run_real_world_benchmarks(lex, gram);
+        run_real_world_benchmarks(lex, gram, user_dict);
         return;
     }
     if run_bench {
@@ -71,7 +89,7 @@ fn main() {
         return;
     }
 
-    run_repl(lex, gram);
+    run_repl(lex, gram, user_dict);
 }
 
 fn run_benchmarks(lex: Lexicon, gram: Option<GramModel>) {
@@ -161,8 +179,8 @@ fn run_benchmarks(lex: Lexicon, gram: Option<GramModel>) {
     }
 }
 
-fn run_real_world_benchmarks(lex: Lexicon, gram: Option<GramModel>) {
-    let mut engine = Engine::with_gram(lex, gram, UserDict::new());
+fn run_real_world_benchmarks(lex: Lexicon, gram: Option<GramModel>, user_dict: UserDict) {
+    let mut engine = Engine::with_gram(lex, gram, user_dict);
     engine.on_focus_change("notepad.exe", 1);
     engine.now_override = Some(DateTimeInfo {
         year: 2026,
@@ -282,8 +300,8 @@ fn run_real_world_benchmarks(lex: Lexicon, gram: Option<GramModel>) {
     );
 }
 
-fn run_repl(lex: Lexicon, gram: Option<GramModel>) {
-    let mut engine = Engine::with_gram(lex, gram, UserDict::new());
+fn run_repl(lex: Lexicon, gram: Option<GramModel>, user_dict: UserDict) {
+    let mut engine = Engine::with_gram(lex, gram, user_dict);
     engine.on_focus_change("notepad.exe", 1);
 
     println!("azpinyin Phase 1 交互测试台");
@@ -391,7 +409,7 @@ fn run_repl(lex: Lexicon, gram: Option<GramModel>) {
                 .as_deref()
                 .map(|t| format!(" [{t}]"))
                 .unwrap_or_default();
-            println!("  {}. {}{}", idx + 1, c.text, tag);
+            println!("  {}. {}{} (score={:.2}, bytes={})", idx + 1, c.text, tag, c.score, c.consumed_bytes);
         }
     }
 }

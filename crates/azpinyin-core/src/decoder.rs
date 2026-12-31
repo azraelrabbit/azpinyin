@@ -289,37 +289,42 @@ pub fn decode_cached(
         lattice.raw.clone()
     };
 
-    // 1. Add top full-reach sentence candidates while filtering noisy non-Top-1 multi-segment splits
-    //    (e.g. uncollocated 1+1 single-char glue like `数如`/`书如`/`方发` under `shuru`/`fangfa`).
+    // 1. Add top full-reach sentence candidates using Rime Poet-style cutoff & prefix diversity
+    //    so noisy non-Top-1 multi-segment splits never clutter Page 1.
     if best_end > 0 {
         let top = &beams[best_end][0];
         let top_score = top.score;
         let top_is_single = top.segment_count <= 1;
         let top_has_uncollocated = top.has_uncollocated_join;
         let mut multi_seg_alts = 0usize;
+        let mut last_kept_score = top_score;
 
         for (idx, path) in beams[best_end].iter().enumerate() {
             if idx > 0 && path.segment_count >= 2 {
                 if top_is_single && best_end <= 10 {
                     // For short word inputs where Top-1 is already a real dictionary word,
                     // suppress uncollocated or weak 1+1/2+1 splits so slots 2-5 stay clean.
-                    if path.has_uncollocated_join || path.score < top_score - 2.4 {
+                    if path.has_uncollocated_join || path.score < top_score - 3.0 {
                         continue;
                     }
                 } else {
                     // For longer sentences, keep up to 3 plausible full-sentence alternatives
-                    // so prefix phrases stay reachable on page 1.
-                    if multi_seg_alts >= 3 || path.score < top_score - 3.2 {
+                    // within a tight score window so prefix phrases stay reachable on page 1.
+                    if multi_seg_alts >= 3
+                        || path.score < top_score - 4.2
+                        || path.score < last_kept_score - 2.8
+                    {
                         continue;
                     }
                     if path.has_uncollocated_join
                         && !top_has_uncollocated
-                        && path.score < top_score - 1.8
+                        && path.score < top_score - 2.0
                     {
                         continue;
                     }
                 }
                 multi_seg_alts += 1;
+                last_kept_score = path.score;
             }
             if seen_texts.insert(path.text.clone()) {
                 candidates.push(Candidate {
@@ -547,8 +552,13 @@ fn expand_span_into_beam(
         }
         let mut gram_score = 0.0f32;
         let mut gram_non_colloc = false;
+        let cn_en_boundary = !path.text.is_empty() && (path.last_is_english || span.is_english);
         if let Some(gm) = gram {
-            if !span.is_english {
+            if cn_en_boundary {
+                // Chinese .gram has no CN<->EN collocations; apply a neutral inter-word transition cost
+                // so mixed sentences (`用 Rust 写`, `提交到 GitHub`, `修复这个 bug`) are not penalized as non-collocations.
+                gram_score = -1.2;
+            } else if !span.is_english {
                 let ctx = if path.text.is_empty() {
                     path.last_text.as_str()
                 } else {
@@ -565,7 +575,25 @@ fn expand_span_into_beam(
         if !path.last_text.is_empty() {
             user_bg = active_user.bigram_bonus(&path.last_text, &span.text);
         }
-        let transition = lex_bg + gram_score + user_bg;
+        let join_pen = if gram.is_none()
+            && !path.text.is_empty()
+            && !path.last_is_english
+            && !span.is_english
+            && lex_bg <= 0.0
+            && user_bg <= 0.0
+        {
+            // Fallback word-join penalty when no `.gram` model is loaded (mirrors Rime's `kPenalty` principle)
+            -2.2
+        } else {
+            0.0
+        };
+        let transition = if gram.is_some() && !path.text.is_empty() {
+            // Preserve true Octagram collocation strength (up to +0.65 log10) while keeping
+            // net step cost (`span.base_score + transition`) strictly negative.
+            (lex_bg + gram_score + user_bg).min(0.65)
+        } else {
+            (lex_bg + gram_score + user_bg + join_pen).min(0.65)
+        };
         let is_uncollocated_join = !path.text.is_empty()
             && !path.last_is_english
             && !span.is_english
@@ -822,8 +850,9 @@ fn emit_matches_for_stack(
         };
 
         // User dictionary entries: only emit standalone OOV user phrases here (known lexicon words
-        // receive `extra_user` boost on top of their real frequency right below).
+        // receive bounded `known_word_weight` adjustment right below).
         let lex_ids = lex.lookup_pinyin(py_key);
+        let top_sys_w = lex_ids.get(0).map(|id| lex.word(id).weight);
         let user_hits = user_dict.lookup(py_key);
         for u in user_hits.iter().take(4) {
             if user_dict.is_deleted(py_key, &u.text) {
@@ -837,14 +866,14 @@ fn emit_matches_for_stack(
                 continue;
             }
             reachable[next_pos] = true;
-            let oov_base = if syl_count == 1 { -5.2 } else { -4.0 };
+            let oov_w = user_dict.oov_phrase_weight(top_sys_w, u, syl_count, now_ts);
             out.push(WordSpan {
                 next_pos,
                 text: u.text.clone(),
                 pinyin: py_key.to_string(),
                 display_seg: py_key.to_string(),
                 word_id: None,
-                base_score: oov_base + user_dict.phrase_bonus(u, now_ts) + cohesion_bonus + total_penalty,
+                base_score: oov_w + cohesion_bonus + total_penalty,
                 is_english: false,
             });
         }
@@ -856,18 +885,26 @@ fn emit_matches_for_stack(
                 continue;
             }
             reachable[next_pos] = true;
-            let extra_user = user_hits
+            let adj_weight = user_hits
                 .iter()
                 .find(|u| u.text == entry.text)
-                .map(|u| user_dict.phrase_bonus(u, now_ts) * 0.5)
-                .unwrap_or(0.0);
+                .map(|u| {
+                    user_dict.known_word_weight(
+                        entry.weight,
+                        top_sys_w.unwrap_or(entry.weight),
+                        u,
+                        syl_count,
+                        now_ts,
+                    )
+                })
+                .unwrap_or(entry.weight);
             out.push(WordSpan {
                 next_pos,
                 text: entry.text.to_string(),
                 pinyin: entry.pinyin.to_string(),
                 display_seg: py_key.to_string(),
                 word_id: Some(id),
-                base_score: entry.weight + cohesion_bonus + total_penalty + extra_user,
+                base_score: adj_weight + cohesion_bonus + total_penalty,
                 is_english: false,
             });
         }
@@ -912,19 +949,32 @@ fn emit_matches_for_stack(
             }
             if matches_stack(entry.pinyin, stack) {
                 reachable[next_pos] = true;
-                let extra_user = user_dict
+                let adj_weight = user_dict
                     .lookup(entry.pinyin)
                     .iter()
                     .find(|u| u.text == entry.text)
-                    .map(|u| user_dict.phrase_bonus(u, now_ts))
-                    .unwrap_or(0.0);
+                    .map(|u| {
+                        let top_sys_w = lex
+                            .lookup_pinyin(entry.pinyin)
+                            .get(0)
+                            .map(|tid| lex.word(tid).weight)
+                            .unwrap_or(entry.weight);
+                        user_dict.known_word_weight(
+                            entry.weight,
+                            top_sys_w,
+                            u,
+                            syl_count,
+                            now_ts,
+                        )
+                    })
+                    .unwrap_or(entry.weight);
                 out.push(WordSpan {
                     next_pos,
                     text: entry.text.to_string(),
                     pinyin: entry.pinyin.to_string(),
                     display_seg: py_key.to_string(),
                     word_id: Some(id),
-                    base_score: entry.weight + cohesion_bonus + total_penalty + extra_pen + extra_user,
+                    base_score: adj_weight + cohesion_bonus + total_penalty + extra_pen,
                     is_english: false,
                 });
                 matched += 1;
@@ -992,10 +1042,32 @@ fn dedup_and_cap_spans(spans: &mut Vec<WordSpan>, start_pos: usize, input_len: u
 }
 
 fn prune_beam(paths: &mut Vec<BeamPath>, width: usize) {
-    paths.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut seen = HashSet::new();
-    paths.retain(|p| seen.insert(p.text.clone()));
-    paths.truncate(width);
+    // Rime Poet-style tie-breaking: higher score first, then fewer word segments on ties
+    paths.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.segment_count.cmp(&b.segment_count))
+    });
+    let mut seen_text = HashSet::new();
+    let mut per_last_word: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(width.min(paths.len()));
+    for p in paths.drain(..) {
+        if !seen_text.insert(p.text.clone()) {
+            continue;
+        }
+        // Maintain Rime Poet-style state diversity: at most 2 paths ending in the exact same
+        // last word stay in the beam so repetitive prefix variants cannot crowd out rival parses.
+        let cnt = per_last_word.entry(p.last_text.clone()).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+        kept.push(p);
+        if kept.len() >= width {
+            break;
+        }
+    }
+    *paths = kept;
 }
 
 #[cfg(test)]
@@ -1068,5 +1140,63 @@ mod tests {
         assert_eq!(decode("xi'an", &lex, None, &user, &cfg, None, 100).candidates[0].text, "西安");
         assert_eq!(decode("quxian", &lex, None, &user, &cfg, None, 100).candidates[0].text, "去西安");
         assert_eq!(decode("woxianquchifan", &lex, None, &user, &cfg, None, 100).candidates[0].text, "我先去吃饭");
+    }
+
+    #[test]
+    fn high_freq_user_single_chars_never_shatter_multi_char_words() {
+        let mut lex = Lexicon::new();
+        lex.add_word("的", "de", Lexicon::freq_to_weight(1e8), false);
+        lex.add_word("得", "de", Lexicon::freq_to_weight(5e6), false);
+        lex.add_word("德", "de", Lexicon::freq_to_weight(2e6), false);
+        lex.add_word("和", "he", Lexicon::freq_to_weight(5e7), false);
+        lex.add_word("或", "huo", Lexicon::freq_to_weight(5e6), false);
+        lex.add_word("国", "guo", Lexicon::freq_to_weight(2e7), false);
+        lex.add_word("过", "guo", Lexicon::freq_to_weight(3e7), false);
+        lex.add_word("德国", "de'guo", Lexicon::freq_to_weight(8e5), false);
+        lex.add_word("利息", "li'xi", Lexicon::freq_to_weight(5e5), false);
+        lex.add_word("德力西", "de'li'xi", Lexicon::freq_to_weight(5e4), false);
+        lex.add_word("电气", "dian'qi", Lexicon::freq_to_weight(3e5), false);
+        lex.add_word("电器", "dian'qi", Lexicon::freq_to_weight(4e5), false);
+        lex.add_word("或者", "huo'zhe", Lexicon::freq_to_weight(2e6), false);
+        lex.finalize();
+
+        let mut user = UserDict::new();
+        let now = 1_798_646_600;
+        for i in 0..300 {
+            user.record_commit("的", "de", None, now - i);
+        }
+        for i in 0..60 {
+            user.record_commit("和", "he", None, now - i);
+        }
+        for i in 0..20 {
+            user.record_commit("或", "huo", None, now - i);
+        }
+        user.record_commit("或者", "huo'zhe", None, now);
+
+        let cfg = DecoderConfig::default();
+
+        // `deguo` must remain `德国` (never `的过` / `的国`)
+        let r1 = decode("deguo", &lex, None, &user, &cfg, None, now);
+        assert_eq!(r1.candidates[0].text, "德国");
+        assert!(r1.candidates[0].score < 0.0);
+
+        // `delixidianqi` must remain `德力西电器`/`德力西电气` (never `的利息电器`)
+        let r2 = decode("delixidianqi", &lex, None, &user, &cfg, None, now);
+        assert!(
+            r2.candidates[0].text == "德力西电器" || r2.candidates[0].text == "德力西电气",
+            "unexpected top candidate: {}",
+            r2.candidates[0].text
+        );
+
+        // `huozhe` must remain `huo'zhe` -> `或者` (never `huo'z'he` -> `或者和`)
+        let r3 = decode("huozhe", &lex, None, &user, &cfg, None, now);
+        assert_eq!(r3.preedit, "huo'zhe");
+        assert_eq!(r3.candidates[0].text, "或者");
+
+        // User-preferred homophone (`电气` over `电器`) still climbs to #1 cleanly
+        user.record_commit("电气", "dian'qi", None, now);
+        user.record_commit("电气", "dian'qi", None, now + 1);
+        let r4 = decode("dianqi", &lex, None, &user, &cfg, None, now + 2);
+        assert_eq!(r4.candidates[0].text, "电气");
     }
 }

@@ -83,20 +83,19 @@
 仓库已通过 `.gitignore` 排除 `/data/`（大体积词库与模型文件不入 Git）。若未准备外部词库，`azpinyin-daemon` 会自动回退到内置精简词库保证可运行；**推荐搭配万象词库 + 万象增强 `.gram` 模型**获得最佳整句体验：
 
 1. **语法语言模型（`.gram`）**：打开 **azpinyin 设置中心 → 词库与自学习 → 语法语言模型**，即可直接一键下载并启用万象 LTS 简体 / 繁体或 Rime 轻量 `.gram`（支持 GitHub 镜像加速、实时进度条、二进制校验与 `< 1 ms` 后台热切换，Windows 与 macOS 均无需管理员权限）；也可手动放置到 `data/raw/wanxiang-lts-zh-hans.gram` 或用户 `models/` 目录。
-2. 使用 `azpinyin-dict-builder` 将万象（或雾凇 `rime-ice`）词典编译为紧凑零拷贝的 `data/azpinyin.azdict`：
+2. 使用 `azpinyin-dict-builder` 将万象原生核心词库编译为紧凑零拷贝的 `data/azpinyin.azdict`（与 `wanxiang-lts-zh-hans.gram` 同源配套，100% CC BY 4.0）：
 
 ```bash
-# 推荐：以雾凇现代常用词频为核心底盘（@1.0），分级合入扩展词库与万象长尾词库（@0.015），兼顾常用词频直觉与 200 万词覆盖
-cargo run -p azpinyin-dict-builder -- --seed \
-  --rime data/raw/rime-ice/cn_dicts/8105.dict.yaml@1.0 \
-  --rime data/raw/rime-ice/cn_dicts/base.dict.yaml@1.0 \
-  --rime data/raw/rime-ice/cn_dicts/ext.dict.yaml@0.6 \
-  --rime data/raw/rime-ice/cn_dicts/41448.dict.yaml@0.01 \
-  --rime data/raw/wanxiang/dicts/dicts/duoyin.dict.yaml@0.4 \
-  --rime data/raw/wanxiang/dicts/dicts/jichu.dict.yaml@0.015 \
+# 推荐：采用万象官方 wanxiang.dict.yaml 核心词表（字表 + 基础 + 多音 + 错音 + 地名 + 名人 + 艺人 + 英文），配合 --seed-en 注入常用开发英文词
+cargo run -p azpinyin-dict-builder -- --seed-en \
+  --rime data/raw/wanxiang/dicts/dicts/zi.dict.yaml@1.0 \
+  --rime data/raw/wanxiang/dicts/dicts/jichu.dict.yaml@1.0 \
+  --rime data/raw/wanxiang/dicts/dicts/duoyin.dict.yaml@1.0 \
+  --rime data/raw/wanxiang/dicts/dicts/cuoyin.dict.yaml@0.5 \
+  --rime data/raw/wanxiang/dicts/dicts/diming.dict.yaml@1.0 \
+  --rime data/raw/wanxiang/dicts/dicts/mingren.dict.yaml@0.8 \
+  --rime data/raw/wanxiang/dicts/dicts/yiren.dict.yaml@0.6 \
   --en data/raw/wanxiang/dicts/dicts/en.dict.yaml \
-  --en data/raw/rime-ice/en_dicts/en.dict.yaml \
-  --en data/raw/rime-ice/en_dicts/en_ext.dict.yaml \
   --out data/azpinyin.azdict
 ```
 
@@ -244,6 +243,5 @@ cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/wanxian
 - **程序本体代码**：采用 **MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**，完整条款见 [LICENSE](LICENSE)。
 - **第三方词表、词典、语言模型与依赖**：严格遵循各自上游原始协议，不受 `MITNC-1.0` 附加排他条款约束（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）：
   - **OpenCC 简繁词表**：Apache-2.0（`BYVoid/OpenCC`）
-  - **万象词库与 `.gram` 模型**：CC BY 4.0（`amzxyz/rime-wanxiang-data`、`amzxyz/RIME-LMDG`）
-  - **雾凇拼音词库（可选聚合构建输入）**：GPL-3.0（`iDvel/rime-ice`）
+  - **万象原生词库与 `.gram` 模型**：CC BY 4.0（`amzxyz/rime-wanxiang-data`、`amzxyz/RIME-LMDG`）
   - **Rime 官方轻量 `.gram`（设置中心按需直链下载）**：LGPL-3.0（`lotem/rime-octagram-data`）

@@ -31,16 +31,7 @@ The `azpinyin` Git repository excludes `/data/` and does not commit compiled dic
 - **Attribution**: Created and maintained by `amzxyz` and Wanxiang contributors.
 - **Usage & Modifications**:
   - Optional `.gram` models (`wanxiang-lts-zh-hans.gram`, `wanxiang-lts-zh-hant.gram`) are downloaded directly from upstream releases by the user without modification.
-  - When used to build `azpinyin.azdict`, Wanxiang YAML dictionaries (`jichu.dict.yaml`, `duoyin.dict.yaml`, `en.dict.yaml`) are stripped of tone/auxiliary marks, frequency-scaled, and compiled into the read-only `azdict v3` binary index. The resulting Wanxiang-derived entries remain under **CC BY 4.0** with no additional restrictions.
-
-### rime-ice (雾凇拼音) Core Dictionaries (Optional Build Input)
-- **Upstream**: https://github.com/iDvel/rime-ice
-- **License**: **GNU General Public License v3.0 (GPL-3.0)** (https://www.gnu.org/licenses/gpl-3.0.html)
-- **Attribution**: Created and maintained by `iDvel` and rime-ice contributors.
-- **Usage & Compliance Notice**:
-  - `rime-ice` dictionaries (`8105.dict.yaml`, `base.dict.yaml`, `ext.dict.yaml`, `41448.dict.yaml`, `en.dict.yaml`, `en_ext.dict.yaml`) are **not** committed to this repository and are **not** linked into `azpinyin` executables.
-  - If a distributed installer includes a prebuilt `data/azpinyin.azdict` compiled from `rime-ice`, that separate read-only data file (`azpinyin.azdict`) is distributed as an independent aggregated work under **GPL-3.0** (for all `rime-ice`-derived content) and **CC BY 4.0** (for Wanxiang-derived content), without any additional restrictions from `MITNC-1.0`. The exact open-source build tool (`crates/azpinyin-dict-builder`) and build command are documented in `README.md`.
-  - Release workflows also provide a `--wanxiang-only` / `wanxiang-only` build option to package a 100% **CC BY 4.0** dictionary with zero GPL-3.0 data.
+  - When used to build `azpinyin.azdict`, Wanxiang YAML dictionaries (`zi.dict.yaml`, `jichu.dict.yaml`, `duoyin.dict.yaml`, `cuoyin.dict.yaml`, `diming.dict.yaml`, `mingren.dict.yaml`, `yiren.dict.yaml`, `en.dict.yaml`) are stripped of tone/auxiliary marks, frequency-scaled, and compiled into the read-only `azdict v3` binary index. The resulting Wanxiang-derived entries remain under **CC BY 4.0** with no additional restrictions.
 
 ### Rime Official Octagram Data (`zh-hans-t-essay-bgw.gram`)
 - **Upstream**:

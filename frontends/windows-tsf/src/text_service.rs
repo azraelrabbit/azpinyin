@@ -291,6 +291,54 @@ impl AzPinyinTextService_Impl {
             let _ = inner.pipe.send_fast(&DaemonRequest::SetSecureMode(is_secure));
         }
     }
+
+    fn clear_composition_on_context(&self, context: &ITfContext, client_id: u32) {
+        let shared_comp = Rc::clone(&self.inner.borrow().composition);
+        if shared_comp.borrow().is_none() {
+            return;
+        }
+        let comp_sink: ITfCompositionSink = self.to_interface();
+        let session = TextUpdateEditSession {
+            context: context.clone(),
+            comp_sink,
+            existing_comp: shared_comp,
+            preedit: String::new(),
+            commit_text: None,
+        };
+        let session_obj: ITfEditSession = session.into();
+        if unsafe {
+            context.RequestEditSession(
+                client_id,
+                &session_obj,
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+            )
+        }
+        .is_err()
+        {
+            *self.inner.borrow().composition.borrow_mut() = None;
+        }
+    }
+
+    fn clear_focused_composition(&self) {
+        let (tm_opt, client_id, has_comp) = {
+            let inner = self.inner.borrow();
+            (
+                inner.thread_mgr.clone(),
+                inner.client_id,
+                inner.composition.borrow().is_some(),
+            )
+        };
+        if !has_comp {
+            return;
+        }
+        if let Some(ctx) = tm_opt.and_then(|tm| {
+            unsafe { tm.GetFocus() }
+                .ok()
+                .and_then(|dm| unsafe { dm.GetTop() }.ok())
+        }) {
+            self.clear_composition_on_context(&ctx, client_id);
+        }
+    }
 }
 
 impl Drop for AzPinyinTextService {
@@ -305,6 +353,7 @@ impl ITfTextInputProcessor_Impl for AzPinyinTextService_Impl {
     }
 
     fn Deactivate(&self) -> windows_core::Result<()> {
+        self.clear_focused_composition();
         let (tm_opt, client_id, cookie, oc_comp, oc_cookie, cv_comp, cv_cookie, lb_item) = {
             let mut inner = self.inner.borrow_mut();
             let tm = inner.thread_mgr.take();
@@ -390,8 +439,22 @@ impl ITfThreadMgrEventSink_Impl for AzPinyinTextService_Impl {
     fn OnSetFocus(
         &self,
         pdimfocus: Ref<'_, ITfDocumentMgr>,
-        _pdimprevfocus: Ref<'_, ITfDocumentMgr>,
+        pdimprevfocus: Ref<'_, ITfDocumentMgr>,
     ) -> windows_core::Result<()> {
+        let (has_comp, client_id) = {
+            let inner = self.inner.borrow();
+            (inner.composition.borrow().is_some(), inner.client_id)
+        };
+        if has_comp {
+            if let Some(prev_ctx) = pdimprevfocus
+                .as_ref()
+                .and_then(|dm| unsafe { dm.GetTop() }.ok())
+            {
+                self.clear_composition_on_context(&prev_ctx, client_id);
+            } else if pdimfocus.is_none() {
+                *self.inner.borrow().composition.borrow_mut() = None;
+            }
+        }
         let mut inner = self.inner.borrow_mut();
         inner.shift_tap_armed = None;
         inner.ctrl_shift_armed = false;
@@ -428,6 +491,7 @@ impl ITfThreadMgrEventSink_Impl for AzPinyinTextService_Impl {
 impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> windows_core::Result<()> {
         if !fforeground.as_bool() {
+            self.clear_focused_composition();
             let mut inner = self.inner.borrow_mut();
             inner.shift_tap_armed = None;
             inner.ctrl_shift_armed = false;
@@ -711,12 +775,31 @@ impl ITfKeyEventSink_Impl for AzPinyinTextService_Impl {
 impl ITfCompositionSink_Impl for AzPinyinTextService_Impl {
     fn OnCompositionTerminated(
         &self,
-        _ecwrite: u32,
-        _pcomposition: Ref<'_, ITfComposition>,
+        ecwrite: u32,
+        pcomposition: Ref<'_, ITfComposition>,
     ) -> windows_core::Result<()> {
-        let mut inner = self.inner.borrow_mut();
-        *inner.composition.borrow_mut() = None;
-        let _ = inner.pipe.send_if_connected(&DaemonRequest::Blur);
+        // Take the tracked composition without holding RefCell borrows across COM calls.
+        // If `tracked` is None, we already committed or ended this composition ourselves.
+        let tracked = self
+            .inner
+            .borrow()
+            .composition
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut c| c.take());
+        if let Some(tracked_comp) = tracked {
+            if ecwrite != 0 {
+                let comp = pcomposition.as_ref().unwrap_or(&tracked_comp);
+                if let Ok(range) = unsafe { comp.GetRange() } {
+                    let _ = unsafe { range.SetText(ecwrite, 0, &[]) };
+                }
+            }
+        }
+        let _ = self
+            .inner
+            .borrow_mut()
+            .pipe
+            .send_if_connected(&DaemonRequest::Blur);
         Ok(())
     }
 }
@@ -1003,11 +1086,10 @@ struct TextUpdateEditSession {
 
 impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> windows_core::Result<()> {
-        let mut comp_opt = self.existing_comp.borrow_mut();
-
         if let Some(commit) = &self.commit_text {
             let wide: Vec<u16> = OsStr::new(commit).encode_wide().collect();
-            if let Some(comp) = comp_opt.take() {
+            let existing = self.existing_comp.borrow_mut().take();
+            if let Some(comp) = existing {
                 if let Ok(range) = unsafe { comp.GetRange() } {
                     let _ = unsafe { range.SetText(ec, 0, &wide) };
                     let _ = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
@@ -1040,7 +1122,8 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
 
         if !self.preedit.is_empty() {
             let wide: Vec<u16> = OsStr::new(&self.preedit).encode_wide().collect();
-            if comp_opt.is_none() {
+            let existing = self.existing_comp.borrow().clone();
+            if existing.is_none() {
                 if let (Ok(inserter), Ok(ctx_comp)) = (
                     self.context.cast::<ITfInsertAtSelection>(),
                     self.context.cast::<ITfContextComposition>(),
@@ -1055,7 +1138,7 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
                         if let Ok(new_comp) =
                             unsafe { ctx_comp.StartComposition(ec, &range, &self.comp_sink) }
                         {
-                            *comp_opt = Some(new_comp);
+                            *self.existing_comp.borrow_mut() = Some(new_comp);
                         }
                         let _ = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
                         let mut sels = [TF_SELECTION {
@@ -1068,7 +1151,7 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
                         }
                     }
                 }
-            } else if let Some(comp) = comp_opt.as_ref() {
+            } else if let Some(comp) = existing {
                 if let Ok(range) = unsafe { comp.GetRange() } {
                     let _ = unsafe { range.SetText(ec, 0, &wide) };
                     let _ = unsafe { range.Collapse(ec, TF_ANCHOR_END) };
@@ -1083,8 +1166,9 @@ impl ITfEditSession_Impl for TextUpdateEditSession_Impl {
                 }
             }
         } else if self.commit_text.is_none() {
-            // Cleared composition (e.g. Escape / Backspace to empty)
-            if let Some(comp) = comp_opt.take() {
+            // Cleared composition (e.g. Escape / Backspace to empty / Focus lost)
+            let existing = self.existing_comp.borrow_mut().take();
+            if let Some(comp) = existing {
                 if let Ok(range) = unsafe { comp.GetRange() } {
                     let _ = unsafe { range.SetText(ec, 0, &[]) };
                 }

@@ -127,11 +127,15 @@ impl GramModel {
                 byte_offset,
                 unit_count,
             },
-            collocation_max_length: 5,
-            collocation_min_length: 3,
-            collocation_penalty: -12.0,
-            non_collocation_penalty: -12.0,
-            weak_collocation_penalty: -24.0,
+            // Official Wanxiang LTS / Rime Octagram calibrated grammar parameters
+            // (from `wanxiang.schema.yaml`): collocation_penalty=-14 vs non_collocation_penalty=-6
+            // filters out weak/coincidental N-gram matches (scale_value <= 8.0) while preserving
+            // strong multi-word collocations up to 6 characters.
+            collocation_max_length: 6,
+            collocation_min_length: 2,
+            collocation_penalty: -14.0,
+            non_collocation_penalty: -6.0,
+            weak_collocation_penalty: -100.0,
             rear_penalty: -18.0,
         })
     }
@@ -146,11 +150,11 @@ impl GramModel {
 
         Ok(Self {
             array: GramBacking::Owned(array),
-            collocation_max_length: 5,
-            collocation_min_length: 3,
-            collocation_penalty: -12.0,
-            non_collocation_penalty: -12.0,
-            weak_collocation_penalty: -24.0,
+            collocation_max_length: 6,
+            collocation_min_length: 2,
+            collocation_penalty: -14.0,
+            non_collocation_penalty: -6.0,
+            weak_collocation_penalty: -100.0,
             rear_penalty: -18.0,
         })
     }
@@ -213,23 +217,26 @@ impl GramModel {
         result
     }
 
-    /// Minimum transition score emitted for non-collocations (`<= 0.0`).
+    /// Minimum transition score emitted for non-collocations in base-10 log space.
+    /// Exact conversion of Wanxiang Octagram's `non_collocation_penalty` (`-6.0` nats / `ln(10)` ≈ `-2.61` log10),
+    /// matching `Lexicon::freq_to_weight`'s `log10` probability scale.
     #[inline]
     pub fn non_collocation_score(&self) -> f32 {
-        -1.65
+        (self.non_collocation_penalty / std::f64::consts::LN_10) as f32
     }
 
-    /// Strictly non-positive transition log-score (`<= 0.0`) for `azpinyin-core`'s Beam Viterbi decoder.
-    /// Strong collocations approach `0.0`; non-collocations pay `-1.65`.
-    /// Staying `<= 0.0` guarantees N-gram transitions NEVER incentivize splitting multi-char words into single chars.
+    /// True Rime Octagram transition log10-score (`query_raw / ln(10)`) for `azpinyin-core`'s
+    /// Beam Viterbi decoder (matching `librime`'s `Grammar::Evaluate` in base-10 log space).
+    /// - Non-collocations (and weak coincidences with `scale_value <= 8.0`) pay `-6.0 / ln(10) ≈ -2.61` log10.
+    /// - Strong collocations rise smoothly up to `+0.65` log10 (strictly less than
+    ///   `|min_single_char_weight| = 1.5`, so splitting a real word into single chars never gains net score).
     pub fn transition_score(&self, context: &str, word: &str, is_rear: bool) -> f32 {
         let floor = self.non_collocation_score();
         let raw = self.query_raw(context, word, is_rear);
         if raw <= self.non_collocation_penalty + 1e-6 {
             floor
         } else {
-            // Map raw in (-12.0, 0.0] smoothly into (floor, 0.0]
-            ((raw / 12.0) * (-floor as f64)).clamp(floor as f64, 0.0) as f32
+            ((raw / std::f64::consts::LN_10) as f32).clamp(floor, 0.65)
         }
     }
 

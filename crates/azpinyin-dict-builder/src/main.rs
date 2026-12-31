@@ -6,7 +6,7 @@ use std::time::Instant;
 use azpinyin_lm::importer::{
     import_bigrams, import_english_dict, import_rime_dict_scaled, import_sogou_scel,
 };
-use azpinyin_lm::seed::build_seed_lexicon;
+use azpinyin_lm::seed::{add_seed_english, build_seed_lexicon};
 use azpinyin_lm::Lexicon;
 
 fn parse_scaled_path(raw: &str) -> (PathBuf, f64) {
@@ -24,8 +24,9 @@ fn print_usage() {
     eprintln!(
         "Usage: azpinyin-dict-builder --out <file.azdict> [options]
 Options:
-  --seed                           Include built-in starter lexicon & bigrams
-  --rime <file.dict.yaml[@scale]>  Import Rime/rime-ice/Wanxiang dict with optional weight scale (repeatable)
+  --seed                           Include built-in starter lexicon & bigrams (for tests)
+  --seed-en                        Include curated developer English terms only (preserves real CN corpus weights)
+  --rime <file.dict.yaml[@scale]>  Import Wanxiang/Rime dict with optional weight scale (repeatable)
   --scel <file.scel>               Import Sogou cell dictionary .scel (repeatable)
   --en <file.tsv>                  Import English wordlist TSV (repeatable)
   --bigram <file.tsv|arpa>         Import Bigram TSV or KenLM ARPA (repeatable)
@@ -41,6 +42,7 @@ fn main() {
     }
 
     let mut include_seed = false;
+    let mut include_seed_en = false;
     let mut rime_files: Vec<(PathBuf, f64)> = Vec::new();
     let mut scel_files: Vec<PathBuf> = Vec::new();
     let mut en_files: Vec<PathBuf> = Vec::new();
@@ -51,6 +53,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--seed" => include_seed = true,
+            "--seed-en" => include_seed_en = true,
             "--rime" if i + 1 < args.len() => {
                 i += 1;
                 rime_files.push(parse_scaled_path(&args[i]));
@@ -93,7 +96,11 @@ fn main() {
     let mut lex = if include_seed {
         build_seed_lexicon()
     } else {
-        Lexicon::new()
+        let mut l = Lexicon::new();
+        if include_seed_en {
+            add_seed_english(&mut l);
+        }
+        l
     };
 
     for (path, scale) in &rime_files {

@@ -621,3 +621,60 @@ pub fn build_seed_lexicon() -> Lexicon {
     lex.finalize();
     lex
 }
+
+/// Add curated developer & technical English terms with canonical casing (`Rust`, `VSCode`,
+/// `GitHub`, `bug`, `macOS`, etc.) without injecting synthetic Chinese test frequencies into
+/// real corpus dictionaries like Wanxiang.
+pub fn add_seed_english(lex: &mut Lexicon) {
+    let en_words: &[(&str, f64)] = &[
+        ("Rust", 4_500_000.0),
+        ("VSCode", 3_800_000.0),
+        ("GitHub", 3_900_000.0),
+        ("Windows", 4_200_000.0),
+        ("macOS", 3_900_000.0),
+        ("Linux", 3_800_000.0),
+        ("GPUI", 2_800_000.0),
+        ("Cargo", 2_900_000.0),
+        ("API", 3_600_000.0),
+        ("HTTP", 3_000_000.0),
+        ("JSON", 3_200_000.0),
+        ("TOML", 2_600_000.0),
+        ("SQL", 3_100_000.0),
+        ("TSF", 2_500_000.0),
+        ("IMKit", 2_400_000.0),
+        ("UI", 3_500_000.0),
+        ("CLI", 2_700_000.0),
+        ("AI", 4_600_000.0),
+        ("bug", 4_100_000.0),
+        ("PR", 3_000_000.0),
+        ("Git", 3_400_000.0),
+        ("Python", 3_700_000.0),
+        ("TypeScript", 3_100_000.0),
+        ("Docker", 3_200_000.0),
+        ("Zed", 2_700_000.0),
+        ("Rime", 2_900_000.0),
+        ("Fcitx", 2_400_000.0),
+        ("CPU", 3_300_000.0),
+        ("GPU", 3_300_000.0),
+        ("DPI", 2_600_000.0),
+        ("IPC", 2_500_000.0),
+        ("DLL", 2_700_000.0),
+        ("IME", 2_800_000.0),
+        ("Ctrl", 3_100_000.0),
+        ("Shift", 3_100_000.0),
+        ("ok", 3_500_000.0),
+        ("hello", 3_200_000.0),
+        ("world", 3_100_000.0),
+        ("test", 3_200_000.0),
+        ("demo", 3_000_000.0),
+    ];
+
+    for &(word, freq) in en_words {
+        lex.add_word(
+            word,
+            &word.to_ascii_lowercase(),
+            Lexicon::freq_to_weight(freq),
+            true,
+        );
+    }
+}

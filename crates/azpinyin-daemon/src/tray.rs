@@ -1,34 +1,20 @@
 #![cfg(windows)]
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowThreadProcessId, LoadIconW, LoadImageW, PostMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HICON, HWND_TOPMOST,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, SWP_SHOWWINDOW, SW_HIDE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, SWP_SHOWWINDOW, SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
-
-const ICON_APP_BRAND: usize = 101;
 
 const TRAY_CLASS: PCWSTR = w!("AzPinyinTrayHost");
-const WM_TRAYICON: u32 = WM_APP + 1;
-const TRAY_ID: u32 = 1;
 
 const CMD_OPEN_SETTINGS: usize = 2001;
 const CMD_TOGGLE_LANG: usize = 2002;
@@ -78,15 +64,15 @@ pub enum TrayAction {
 struct TrayState {
     status: TrayStatus,
     pending: Vec<TrayAction>,
-    hicon: HICON,
-    taskbar_created_msg: u32,
     menu_open: bool,
 }
 
+/// Hidden Win32 popup menu host for the native Windows TSF taskbar input-mode button (`中`/`繁`/`英`).
+/// Does NOT add a redundant `Shell_NotifyIconW` notification-area icon because the Windows TSF
+/// language bar already provides both the `中`/`英` mode button (left-click toggle, right-click menu)
+/// and the `拼` input-method profile icon.
 pub struct SystemTray {
     hwnd: HWND,
-    hicon: HICON,
-    owns_icon: bool,
     state_ptr: *mut TrayState,
 }
 
@@ -108,7 +94,7 @@ impl SystemTray {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 TRAY_CLASS,
-                w!("azpinyin tray"),
+                w!("azpinyin menu host"),
                 WS_POPUP,
                 0,
                 0,
@@ -121,67 +107,23 @@ impl SystemTray {
             )?
         };
 
-        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
-        let (hicon, owns_icon) = match unsafe {
-            LoadImageW(
-                Some(hinst.into()),
-                PCWSTR(ICON_APP_BRAND as *const u16),
-                IMAGE_ICON,
-                cx,
-                cy,
-                LR_DEFAULTCOLOR,
-            )
-        } {
-            Ok(h) => (HICON(h.0), true),
-            Err(_) => (unsafe { LoadIconW(None, IDI_APPLICATION)? }, false),
-        };
-
-        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        let tip_text = format_tooltip(&initial_status);
         let state_ptr = Box::into_raw(Box::new(TrayState {
             status: initial_status,
             pending: Vec::new(),
-            hicon,
-            taskbar_created_msg,
             menu_open: false,
         }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        add_tray_icon(hwnd, hicon, &tip_text);
-
-        Ok(Self {
-            hwnd,
-            hicon,
-            owns_icon,
-            state_ptr,
-        })
+        Ok(Self { hwnd, state_ptr })
     }
 
     pub fn update_status(&mut self, status: TrayStatus) {
-        let changed = unsafe {
+        unsafe {
             let st = &mut *self.state_ptr;
-            if st.status == status {
-                false
-            } else {
+            if st.status != status {
                 st.status = status;
-                true
-            }
-        };
-        if changed {
-            let tip_text = unsafe { format_tooltip(&(*self.state_ptr).status) };
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: self.hwnd,
-                uID: TRAY_ID,
-                uFlags: NIF_TIP,
-                ..Default::default()
-            };
-            write_wide_tip(&mut nid.szTip, &tip_text);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
     }
@@ -190,7 +132,7 @@ impl SystemTray {
         unsafe { std::mem::take(&mut (*self.state_ptr).pending) }
     }
 
-    /// Show the unified tray context menu at the requested screen coordinates (or cursor pos if `(0, 0)`).
+    /// Show the unified context menu at the requested screen coordinates (or cursor pos if `(0, 0)`).
     /// Works reliably even when no application window has input focus (e.g. Desktop/Taskbar focused).
     pub fn show_menu_at(&mut self, x: i32, y: i32) {
         let (pt_x, pt_y) = if x != 0 || y != 0 {
@@ -204,35 +146,9 @@ impl SystemTray {
     }
 }
 
-fn add_tray_icon(hwnd: HWND, hicon: HICON, tip_text: &str) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: TRAY_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_TRAYICON,
-        hIcon: hicon,
-        ..Default::default()
-    };
-    write_wide_tip(&mut nid.szTip, tip_text);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-    }
-}
-
 impl Drop for SystemTray {
     fn drop(&mut self) {
-        let nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: TRAY_ID,
-            ..Default::default()
-        };
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            if self.owns_icon && !self.hicon.is_invalid() {
-                let _ = DestroyIcon(self.hicon);
-            }
             SetWindowLongPtrW(
                 self.hwnd,
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
@@ -244,37 +160,6 @@ impl Drop for SystemTray {
     }
 }
 
-fn format_tooltip(st: &TrayStatus) -> String {
-    let mut line1 = if !st.chinese {
-        "英文模式".to_string()
-    } else if st.traditional {
-        "繁体中文模式".to_string()
-    } else {
-        "中文模式".to_string()
-    };
-    let mut extras = Vec::new();
-    if st.chinese && st.chinese_punct {
-        extras.push("中文标点");
-    }
-    if st.full_width {
-        extras.push("全角");
-    }
-    if !extras.is_empty() {
-        line1.push('（');
-        line1.push_str(&extras.join(" · "));
-        line1.push('）');
-    }
-    format!("{line1}\n左键切换中/英 · 右键打开输入法选项")
-}
-
-fn write_wide_tip(dst: &mut [u16], text: &str) {
-    dst.fill(0);
-    let max_chars = dst.len().saturating_sub(1);
-    for (slot, ch) in dst.iter_mut().zip(OsStr::new(text).encode_wide().take(max_chars)) {
-        *slot = ch;
-    }
-}
-
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -282,28 +167,7 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState };
-    if !ptr.is_null() {
-        let tb_msg = unsafe { (*ptr).taskbar_created_msg };
-        if tb_msg != 0 && msg == tb_msg {
-            let (hicon, tip) = unsafe { ((*ptr).hicon, format_tooltip(&(*ptr).status)) };
-            add_tray_icon(hwnd, hicon, &tip);
-            return LRESULT(0);
-        }
-    }
     match msg {
-        WM_TRAYICON if !ptr.is_null() => {
-            let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                let mut pt = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut pt) };
-                show_context_menu_at(hwnd, ptr, pt.x, pt.y);
-            } else if event == WM_LBUTTONUP {
-                unsafe { (*ptr).pending.push(TrayAction::ToggleLanguage) };
-            } else if event == WM_LBUTTONDBLCLK {
-                unsafe { (*ptr).pending.push(TrayAction::OpenSettings) };
-            }
-            LRESULT(0)
-        }
         WM_COMMAND if !ptr.is_null() => {
             if let Some(a) = command_id_to_action(wparam.0 & 0xFFFF) {
                 unsafe { (*ptr).pending.push(a) };

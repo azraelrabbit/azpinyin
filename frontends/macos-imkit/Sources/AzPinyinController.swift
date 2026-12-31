@@ -394,16 +394,14 @@ final class AzPinyinController: IMKInputController {
             Self.panel.hidePanel()
             return
         }
-        let client = (sender as? IMKTextInput) ?? (currentClient as? IMKTextInput)
-        if let client = client {
-            let committed = dispatchKey(vkey: 0x0D, ch: "\r", mods: 0, pressed: true, client: client)
-            if !committed && !currentPreedit.isEmpty {
-                client.insertText(currentPreedit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
-                _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
-            }
-        } else {
-            _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
+        if let client = (sender as? IMKTextInput) ?? (currentClient as? IMKTextInput) {
+            client.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
         }
+        _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
         isComposingLocally = false
         currentPreedit = ""
         Self.panel.hidePanel()

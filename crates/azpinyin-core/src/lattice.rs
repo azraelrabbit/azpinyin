@@ -1,6 +1,9 @@
 use azpinyin_lm::Lexicon;
 
-use crate::pinyin::{is_valid_initial, is_valid_syllable, normalize_syllable, FuzzyConfig};
+use crate::pinyin::{
+    is_standalone_only_syllable, is_valid_initial, is_valid_syllable, normalize_syllable,
+    FuzzyConfig,
+};
 
 const MAX_SYLLABLE_LEN: usize = 6;
 const MAX_ENGLISH_LEN: usize = 20;
@@ -78,6 +81,13 @@ impl InputLattice {
                 }
                 if end - start <= MAX_SYLLABLE_LEN && is_valid_syllable(slice) {
                     let norm = normalize_syllable(slice);
+                    if is_standalone_only_syllable(&norm) {
+                        let left_delim = start == 0 || bytes[start - 1] == b'\'';
+                        let right_delim = end == n || bytes[end] == b'\'';
+                        if !(left_delim && right_delim) {
+                            continue;
+                        }
+                    }
                     let next_pos = skip_apostrophes(&raw, end);
                     let internal_vowel_split = is_unseparated_internal_vowel_split(&raw, start, end);
                     for (variant, penalty) in fuzzy.expand_syllable(&norm) {
@@ -93,7 +103,8 @@ impl InputLattice {
                         });
                     }
                 } else if enable_auto_correct {
-                    if let Some((fixed, pen)) = auto_correct_syllable(slice) {
+                    let followed_by_vowel = end < n && is_unseparated_vowel(bytes, end);
+                    if let Some((fixed, pen)) = auto_correct_syllable(slice, followed_by_vowel) {
                         let next_pos = skip_apostrophes(&raw, end);
                         edges_from[start].push(AtomEdge {
                             start,
@@ -131,12 +142,19 @@ impl InputLattice {
                     }
                 }
                 // Single-letter initial (only if it is a valid consonant initial, e.g. w, m, z, g, n, h...)
-                // Nasal coda protection: never steal the coda `n` or `g` of an unseparated valid full syllable
-                // (e.g. `hun` in `hunjl` must NOT split into `hu` + jianpin `n` -> "湖南",
-                // and `yuan` in `yuansheng` must NOT split into `yu` + `a` + jianpin `n` -> "与啊女生").
+                // Phonological pruning:
+                // 1. Never steal the coda `n`/`g` (or `r` of `er`) of an unseparated valid full syllable.
+                // 2. Never split a retroflex digraph (`zh`/`ch`/`sh`) followed by an unseparated vowel
+                //    into `z`/`c`/`s` + `h...` (e.g. `huozhe` must NEVER become `huo`+`z`+`he` -> "或者和").
                 if start + 1 <= max_end && !is_unseparated_vowel(bytes, start + 1) {
                     let s1 = &raw[start..start + 1];
-                    if is_valid_initial(s1) && !is_nasal_coda_of_prev_syllable(&raw, start) {
+                    let splits_retroflex_syllable = matches!(s1, "z" | "c" | "s")
+                        && bytes.get(start + 1) == Some(&b'h')
+                        && is_unseparated_vowel(bytes, start + 2);
+                    if is_valid_initial(s1)
+                        && !splits_retroflex_syllable
+                        && !is_nasal_coda_of_prev_syllable(&raw, start)
+                    {
                         let next_pos = skip_apostrophes(&raw, start + 1);
                         for (init_var, fz_pen) in fuzzy.expand_initial(s1) {
                             edges_from[start].push(AtomEdge {
@@ -247,6 +265,32 @@ impl InputLattice {
             }
         }
 
+        // Rime Syllabifier-style SpellingType dominance:
+        // When the entire input already has a complete valid Full-Pinyin segmentation (e.g. `huozhe`,
+        // `delixidianqi`, `shanghai`, `womenxianzaikaishi`), prune inferior unseparated JianpinInitial
+        // edges so full pinyin strictly dominates abbreviations and never splits valid full syllables.
+        // Inputs with incomplete tails (`huoz`, `hunjl`), pure/mixed jianpin (`nh`, `zgrm`, `wmen`),
+        // or explicit apostrophe splits (`huo'z'he`) do NOT satisfy `full_reach[n]` and keep full jianpin support.
+        if enable_jianpin && n > 0 {
+            let mut full_reach = vec![false; n + 1];
+            full_reach[0] = true;
+            for pos in 0..n {
+                if !full_reach[pos] {
+                    continue;
+                }
+                for e in &edges_from[pos] {
+                    if matches!(e.kind, AtomKind::FullSyllable { penalty, .. } if penalty > -1.1) {
+                        full_reach[e.next_pos] = true;
+                    }
+                }
+            }
+            if full_reach[n] {
+                for pos in 0..n {
+                    edges_from[pos].retain(|e| !matches!(e.kind, AtomKind::JianpinInitial { .. }));
+                }
+            }
+        }
+
         Self { raw, edges_from }
     }
 
@@ -299,12 +343,18 @@ fn is_unseparated_vowel(bytes: &[u8], pos: usize) -> bool {
     )
 }
 
-/// Returns true when `raw[start]` is `'n'` or `'g'` immediately following an unseparated prefix
-/// that together with `raw[start]` forms a valid Mandarin syllable ending in `-n` or `-ng`
-/// (e.g. `hu` + `n` = `hun`, `shan` + `g` = `shang`, `yua` + `n` = `yuan`).
+/// Returns true when `raw[start]` is `'n'`/`'g'` (coda of `-n`/`-ng` syllable) or `'r'` (coda of
+/// standalone/apostrophe-initial `er`) immediately following an unseparated valid syllable prefix
+/// (e.g. `hu` + `n` = `hun`, `shan` + `g` = `shang`, `yua` + `n` = `yuan`, `e` + `r` = `er`).
 fn is_nasal_coda_of_prev_syllable(raw: &str, start: usize) -> bool {
     let bytes = raw.as_bytes();
-    if start == 0 || !matches!(bytes[start], b'n' | b'g') || bytes[start - 1] == b'\'' {
+    if start == 0 || bytes[start - 1] == b'\'' {
+        return false;
+    }
+    if bytes[start] == b'r' {
+        return bytes[start - 1] == b'e' && (start == 1 || bytes[start - 2] == b'\'');
+    }
+    if !matches!(bytes[start], b'n' | b'g') {
         return false;
     }
     let min_prev = start.saturating_sub(MAX_SYLLABLE_LEN - 1);
@@ -354,7 +404,7 @@ fn is_unseparated_internal_vowel_split(raw: &str, start: usize, end: usize) -> b
 ///    `aung`->`uang`, `oing`->`iong`, `eu`->`ue`, `jei/qei/xei`->`jie/qie/xie`)
 /// 3. Retroflex initial swaps (`hz`->`zh`, `hc`->`ch`, `hs`->`sh`)
 /// 4. Single accidental repeat-key collapse (`zhonng`->`zhong`, `shuu`->`shu`, `nii`->`ni`)
-fn auto_correct_syllable(slice: &str) -> Option<(String, f32)> {
+fn auto_correct_syllable(slice: &str, followed_by_vowel: bool) -> Option<(String, f32)> {
     if slice.len() < 3 {
         return None;
     }
@@ -409,6 +459,11 @@ fn auto_correct_syllable(slice: &str) -> Option<(String, f32)> {
     let bytes = slice.as_bytes();
     for i in 0..bytes.len().saturating_sub(1) {
         if bytes[i] == bytes[i + 1] {
+            // Do not collapse a trailing doubled consonant (`n`/`g`) when followed by an unseparated vowel
+            // (e.g. `jinnan` = `jin`+`nan` must NOT be misread as `jinn`->`jin` + `an`).
+            if i + 2 == bytes.len() && followed_by_vowel && matches!(bytes[i], b'n' | b'g') {
+                continue;
+            }
             let mut collapsed = String::with_capacity(slice.len() - 1);
             collapsed.push_str(&slice[..i]);
             collapsed.push_str(&slice[i + 1..]);
@@ -494,6 +549,53 @@ mod tests {
                 AtomKind::FullSyllable { syllable, internal_vowel_split: true, .. } if syllable == "an"
             ));
         assert!(an_marked_split, "unseparated internal split `yu`+`an` should be flagged");
+    }
+
+    #[test]
+    fn blocks_retroflex_digraph_splitting_and_bare_nasal_midword_syllables() {
+        let lex = build_seed_lexicon();
+
+        // `huozhe`: 'z' at offset 3 is part of retroflex `zhe`, must NOT become JianpinInitial("z") -> `huo'z'he`
+        let lat_hz = InputLattice::build("huozhe", &lex, &FuzzyConfig::none(), true, true, true);
+        let splits_zhe = lat_hz.edges_from[3]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "z"));
+        assert!(!splits_zhe, "`huozhe` must not split `zhe` into jianpin `z` + `he`");
+
+        // Mid-typing `huoz` (no following `h`+vowel) still allows jianpin `z`
+        let lat_huoz = InputLattice::build("huoz", &lex, &FuzzyConfig::none(), true, true, true);
+        let allows_huoz = lat_huoz.edges_from[3]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "z"));
+        assert!(allows_huoz, "mid-typing `huoz` should still emit jianpin `z`");
+
+        // Pure jianpin `zh` still allows `z` + `h` (e.g. 之后/综合)
+        let lat_zh = InputLattice::build("zh", &lex, &FuzzyConfig::none(), true, true, true);
+        let allows_zh_split = lat_zh.edges_from[0]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "z"));
+        assert!(allows_zh_split);
+
+        // Explicit apostrophe `huo'z'he` still allows jianpin `z`
+        let lat_apos = InputLattice::build("huo'z'he", &lex, &FuzzyConfig::none(), true, true, true);
+        let allows_apos = lat_apos.edges_from[4]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "z"));
+        assert!(allows_apos);
+
+        // `erqie`: 'r' at offset 1 is coda of `er`, must NOT become JianpinInitial("r")
+        let lat_er = InputLattice::build("erqie", &lex, &FuzzyConfig::none(), true, true, true);
+        let steals_r = lat_er.edges_from[1]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::JianpinInitial { initial, .. } if initial == "r"));
+        assert!(!steals_r, "`erqie` must not steal `r` from `er` as jianpin");
+
+        // Bare interjection `n` must NOT be emitted as a 0-penalty FullSyllable inside `yuansheng`
+        let lat_ys = InputLattice::build("yuansheng", &lex, &FuzzyConfig::none(), true, true, true);
+        let bare_n = lat_ys.edges_from[3]
+            .iter()
+            .any(|e| matches!(&e.kind, AtomKind::FullSyllable { syllable, .. } if syllable == "n"));
+        assert!(!bare_n, "bare `n` must not be emitted as FullSyllable mid-word");
     }
 
     #[test]
