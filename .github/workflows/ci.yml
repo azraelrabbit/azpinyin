@@ -32,7 +32,7 @@ jobs:
       - name: Verify macOS Swift IMKit & WKWebView compilation
         if: runner.os == 'macOS'
         run: |
-          swiftc -O -framework Carbon -framework Cocoa -framework InputMethodKit \
+          swiftc -O -framework Carbon -framework Cocoa -framework InputMethodKit -framework QuartzCore \
             frontends/macos-imkit/Sources/AzPinyinController.swift \
             frontends/macos-imkit/Sources/CandidatePanel.swift \
             -o /tmp/AzPinyin-ci-check

@@ -11,6 +11,7 @@ final class UnixIpcClient {
     private var fd: Int32 = -1
     private var readBuf: [UInt8] = []
     private let socketPath: String
+    private let ioLock = NSLock()
     private static let reviveLock = NSLock()
     private static var lastReviveTime: TimeInterval = 0
     private static let warmupQueue = DispatchQueue(label: "dev.azpinyin.imkit.warmup", qos: .userInitiated)
@@ -37,6 +38,12 @@ final class UnixIpcClient {
     }
 
     func disconnect() {
+        ioLock.lock()
+        disconnectLocked()
+        ioLock.unlock()
+    }
+
+    private func disconnectLocked() {
         if fd >= 0 {
             close(fd)
             fd = -1
@@ -187,6 +194,8 @@ final class UnixIpcClient {
     }
 
     func sendLine(_ line: String, allowReviveWait: Bool = true) -> String? {
+        ioLock.lock()
+        defer { ioLock.unlock() }
         let data = Array(line.utf8)
         for attempt in 0..<2 {
             if !ensureConnected() {
@@ -211,13 +220,13 @@ final class UnixIpcClient {
                 }
             }
             if !writeAll(data) {
-                disconnect()
+                disconnectLocked()
                 continue
             }
             if let resp = readLine() {
                 return resp
             }
-            disconnect()
+            disconnectLocked()
         }
         return nil
     }
@@ -226,7 +235,9 @@ final class UnixIpcClient {
 /// Ultra-thin macOS IMKit controller forwarding events to `azpinyin-daemon` over Unix Domain Socket.
 @objc(AzPinyinController)
 final class AzPinyinController: IMKInputController {
-    private let ipc = UnixIpcClient()
+    /// Shared persistent socket across controller instances to eliminate per-field reconnect/accept latency.
+    private static let sharedIpc = UnixIpcClient()
+    private var ipc: UnixIpcClient { Self.sharedIpc }
     private static let panel: CandidatePanel = {
         let p = CandidatePanel()
         p.onSelectCandidate = { _, label in
@@ -260,6 +271,8 @@ final class AzPinyinController: IMKInputController {
     private var ctrlShiftChordTime: TimeInterval = 0
     private var suppressSoloUntilEmpty = false
     private var lastSecureMode = false
+    private var lastValidAnchorRect: NSRect = .zero
+    private var lastValidAnchorTime: TimeInterval = 0
 
     private func syncSecureMode(force: Bool = false, allowReviveWait: Bool = true) {
         let isSecure = IsSecureEventInputEnabled()
@@ -522,14 +535,18 @@ final class AzPinyinController: IMKInputController {
         }
         let ch = resolveEventChar(event, mods: mods)
 
-        // Feed real surrounding text before caret to daemon when starting a new composition or digit-adjacent punctuation
+        // Keep keystroke #1 free of slow cross-process `attributedSubstring` XPC calls:
+        // - For letters `a`..`z`, preceding context is fetched asynchronously right after keystroke #1 renders.
+        // - For digit-adjacent punctuation (`.` `:` `,` `/`), only query when Chinese punctuation is active.
         let isDigitPunct = ch == "." || ch == ":" || ch == "," || ch == "/"
         if !isComposingLocally {
             syncSecureMode()
         }
-        if !isComposingLocally && mods == 0 && ((0x41...0x5A).contains(vkey) || isDigitPunct) {
-            if let ctx = extractPrecedingContext(client: client), !ctx.isEmpty {
-                _ = ipc.sendLine("CTX\t\(wireEsc(ctx))\n")
+        if !isComposingLocally && mods == 0 && isDigitPunct
+            && Self.cachedStatus.chinese && Self.cachedStatus.chinesePunct
+        {
+            if let ctx = extractPrecedingContext(client: client, beforeMarkedText: false), !ctx.isEmpty {
+                _ = ipc.sendLine("CTX\t\(wireEsc(ctx))\n", allowReviveWait: false)
             }
         }
 
@@ -752,14 +769,11 @@ final class AzPinyinController: IMKInputController {
     // MARK: - Core Dispatch & Caret / Context Helpers
 
     private func dispatchKey(vkey: UInt16, ch: Character?, mods: UInt8, pressed: Bool, client: IMKTextInput) -> Bool {
-        let anchorRect = queryAnchorRect(client: client)
-        let cx = Int(anchorRect.origin.x)
-        let cy = Int(anchorRect.origin.y)
-        let cw = max(1, Int(anchorRect.size.width))
-        let chH = max(18, Int(anchorRect.size.height))
         let cp = ch?.unicodeScalars.first?.value ?? 0
 
-        let cmd = "KEY\t\(vkey)\t\(cp)\t\(mods)\t\(pressed ? 1 : 0)\t\(cx),\(cy),\(cw),\(chH)\n"
+        // Single round-trip KEYP -> KEYPOP: eliminates extra GETPOPUP IPC and avoids querying caret rect
+        // before `setMarkedText` (which caused left-edge flash on keystroke #1 and wasted XPC on Space commit).
+        let cmd = "KEYP\t\(vkey)\t\(cp)\t\(mods)\t\(pressed ? 1 : 0)\t0,0,1,20\n"
         guard let resp = ipc.sendLine(cmd) else {
             // Daemon offline: fail open cleanly without leaving ghost markedText
             if isComposingLocally {
@@ -775,54 +789,95 @@ final class AzPinyinController: IMKInputController {
             return false
         }
         let parts = resp.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
-        guard parts.count >= 5, parts[0] == "KEYRES" else { return false }
+        guard parts.count >= 14, parts[0] == "KEYPOP" else { return false }
 
         let handled = parts[1] == "1"
         let preedit = wireUnesc(String(parts[2]))
         let hasCommit = parts[3] == "1"
         let commitText = wireUnesc(String(parts[4]))
+        let popupVisible = parts[5] == "1"
 
-        if hasCommit {
-            client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+        // Keep cached status fresh for zero-IPC digit-punctuation & menu checks
+        let langBadge = wireUnesc(String(parts[7]))
+        let punctBadge = wireUnesc(String(parts[8]))
+        if !langBadge.isEmpty {
+            Self.cachedStatus = (
+                chinese: langBadge != "英",
+                chinesePunct: punctBadge.hasPrefix("中标"),
+                traditional: langBadge == "繁",
+                fullWidth: punctBadge.contains("全")
+            )
         }
+
         if !preedit.isEmpty {
+            let startedNewComposition = !isComposingLocally
+            if hasCommit {
+                client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            }
             isComposingLocally = true
             currentPreedit = preedit
             let attr = NSAttributedString(
                 string: preedit,
                 attributes: [.underlineStyle: NSUnderlineStyle.single.rawValue]
             )
+            // MUST call `setMarkedText` BEFORE `queryAnchorRect`: without an active marked range,
+            // Chromium/Electron/WebKit/AppKit return index 0 (x=0 left edge of window/screen) on keystroke #1!
             client.setMarkedText(
                 attr,
                 selectionRange: NSRange(location: preedit.utf16.count, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
-            if let popupLine = ipc.sendLine("GETPOPUP\n") {
-                Self.panel.updateFromWireLine(popupLine, anchorRect: anchorRect)
+            if popupVisible {
+                let anchorRect = queryAnchorRect(client: client)
+                Self.panel.updateFromPopupParts(parts.dropFirst(5), anchorRect: anchorRect)
+            } else {
+                Self.panel.hidePanel()
+            }
+            if startedNewComposition {
+                scheduleAsyncContextSync(client: client)
             }
         } else {
-            // If `insertText` committed, IMKit already replaced/cleared the active marked text.
-            // Only call `setMarkedText("")` when cancelling/backspacing composition to empty (never on idle keys!).
-            if isComposingLocally {
-                if !hasCommit {
-                    client.setMarkedText(
-                        "",
-                        selectionRange: NSRange(location: 0, length: 0),
-                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-                    )
-                }
+            // Hide panel IMMEDIATELY before `insertText` for instant Space-commit responsiveness
+            if !popupVisible {
+                Self.panel.hidePanel()
+            }
+            if hasCommit {
+                client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                isComposingLocally = false
+                currentPreedit = ""
+            } else if isComposingLocally {
+                client.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
                 isComposingLocally = false
                 currentPreedit = ""
             }
-            if handled {
-                if let popupLine = ipc.sendLine("GETPOPUP\n") {
-                    Self.panel.updateFromWireLine(popupLine, anchorRect: anchorRect)
-                } else {
-                    Self.panel.hidePanel()
-                }
+            if handled && popupVisible {
+                let anchorRect = queryAnchorRect(client: client)
+                Self.panel.updateFromPopupParts(parts.dropFirst(5), anchorRect: anchorRect)
             }
         }
         return handled
+    }
+
+    private func scheduleAsyncContextSync(client: IMKTextInput) {
+        let clientObj = client as AnyObject
+        DispatchQueue.main.async { [weak self, weak clientObj] in
+            guard let self = self,
+                  self.isComposingLocally,
+                  Self.activeController === self,
+                  let obj = clientObj,
+                  self.currentClient === obj,
+                  let activeClient = obj as? IMKTextInput
+            else {
+                return
+            }
+            if let ctx = self.extractPrecedingContext(client: activeClient, beforeMarkedText: true), !ctx.isEmpty {
+                _ = self.ipc.sendLine("CTX\t\(wireEsc(ctx))\n", allowReviveWait: false)
+            }
+        }
     }
 
     private func showPendingPopupIfAny() {
@@ -871,21 +926,79 @@ final class AzPinyinController: IMKInputController {
         return id
     }
 
+    private func isDegenerateAnchorRect(_ r: NSRect) -> Bool {
+        if !r.origin.x.isFinite || !r.origin.y.isFinite || !r.size.width.isFinite || !r.size.height.isFinite {
+            return true
+        }
+        if r.origin.x == 0 && r.origin.y == 0 {
+            return true
+        }
+        if r.origin.x == 0 && r.size.width <= 0 && r.size.height <= 0 {
+            return true
+        }
+        return false
+    }
+
+    private func isSuspiciousLeftEdge(_ r: NSRect) -> Bool {
+        r.origin.x == 0 && r.size.width <= 1
+    }
+
     private func queryAnchorRect(client: IMKTextInput) -> NSRect {
         var lineRect = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-        if lineRect.origin.x == 0 && lineRect.origin.y == 0 && lineRect.size.width == 0 && lineRect.size.height == 0 {
-            let mouse = NSEvent.mouseLocation
-            return NSRect(x: mouse.x, y: mouse.y, width: 2, height: 22)
+        if isDegenerateAnchorRect(lineRect) || isSuspiciousLeftEdge(lineRect) {
+            let mr = client.markedRange()
+            if mr.location != NSNotFound {
+                let r = client.firstRect(forCharacterRange: NSRange(location: mr.location, length: 0), actualRange: nil)
+                if !isDegenerateAnchorRect(r) && !isSuspiciousLeftEdge(r) {
+                    lineRect = r
+                } else if isDegenerateAnchorRect(lineRect) && !isDegenerateAnchorRect(r) {
+                    lineRect = r
+                }
+            }
         }
-        return lineRect
+        if isDegenerateAnchorRect(lineRect) || isSuspiciousLeftEdge(lineRect) {
+            let sr = client.selectedRange()
+            if sr.location != NSNotFound {
+                let r = client.firstRect(forCharacterRange: NSRange(location: sr.location, length: 0), actualRange: nil)
+                if !isDegenerateAnchorRect(r) && !isSuspiciousLeftEdge(r) {
+                    lineRect = r
+                } else if isDegenerateAnchorRect(lineRect) && !isDegenerateAnchorRect(r) {
+                    lineRect = r
+                }
+            }
+        }
+        if !isDegenerateAnchorRect(lineRect) {
+            lastValidAnchorRect = lineRect
+            lastValidAnchorTime = ProcessInfo.processInfo.systemUptime
+            return lineRect
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !isDegenerateAnchorRect(lastValidAnchorRect) && now - lastValidAnchorTime < 2.0 {
+            return lastValidAnchorRect
+        }
+        let mouse = NSEvent.mouseLocation
+        return NSRect(x: mouse.x, y: mouse.y, width: 2, height: 22)
     }
 
-    private func extractPrecedingContext(client: IMKTextInput) -> String? {
-        let sel = client.selectedRange()
-        guard sel.location != NSNotFound, sel.location > 0 else { return nil }
-        let lookback = min(12, sel.location)
-        let range = NSRange(location: sel.location - lookback, length: lookback)
+    private func extractPrecedingContext(client: IMKTextInput, beforeMarkedText: Bool) -> String? {
+        let anchorLoc: Int
+        if beforeMarkedText {
+            let mr = client.markedRange()
+            if mr.location != NSNotFound && mr.location > 0 {
+                anchorLoc = mr.location
+            } else {
+                let sr = client.selectedRange()
+                guard sr.location != NSNotFound, sr.location > 0 else { return nil }
+                anchorLoc = sr.location
+            }
+        } else {
+            let sel = client.selectedRange()
+            guard sel.location != NSNotFound, sel.location > 0 else { return nil }
+            anchorLoc = sel.location
+        }
+        let lookback = min(12, anchorLoc)
+        let range = NSRange(location: anchorLoc - lookback, length: lookback)
         guard let raw = client.attributedSubstring(from: range)?.string, !raw.isEmpty else {
             return nil
         }

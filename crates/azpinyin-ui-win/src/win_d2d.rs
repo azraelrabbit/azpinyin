@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
     PeekMessageW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND,
+    SWP_NOACTIVATE, SWP_NOREDRAW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -625,6 +625,7 @@ impl RendererState {
 /// Hardware-accelerated Direct2D / DirectWrite non-activating floating IME candidate window.
 pub struct CandidatePopup {
     hwnd: HWND,
+    is_shown: bool,
     state: Box<RendererState>,
 }
 
@@ -654,8 +655,8 @@ impl CandidatePopup {
                 WINDOW_CLASS,
                 w!("azpinyin"),
                 WS_POPUP,
-                0,
-                0,
+                -10000,
+                -10000,
                 220,
                 72,
                 None,
@@ -682,7 +683,11 @@ impl CandidatePopup {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        Ok(Self { hwnd, state })
+        Ok(Self {
+            hwnd,
+            is_shown: false,
+            state,
+        })
     }
 
     pub fn set_theme(&mut self, theme: Theme) -> windows::core::Result<()> {
@@ -713,6 +718,7 @@ impl CandidatePopup {
 
         self.state.current_dpi = dpi;
         unsafe {
+            // Move & resize without revealing yet so Direct2D paints fresh content BEFORE the window appears
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -720,7 +726,7 @@ impl CandidatePopup {
                 y,
                 w_px,
                 h_px,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOREDRAW,
             );
             // Re-verify actual window DPI after cross-monitor move in case monitor boundary shifted it
             let actual_dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
@@ -745,18 +751,26 @@ impl CandidatePopup {
                     y,
                     w_px,
                     h_px,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_NOREDRAW,
                 );
             }
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.state.paint(self.hwnd);
+        if !self.is_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.is_shown = true;
+        }
     }
 
     pub fn hide(&mut self) {
         self.state.model.visible = false;
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        if self.is_shown {
+            self.is_shown = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 

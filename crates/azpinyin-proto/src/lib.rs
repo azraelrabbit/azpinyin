@@ -139,6 +139,14 @@ pub enum DaemonRequest {
         pressed: bool,
         caret: CaretRect,
     },
+    /// Combined key event + popup snapshot in a single IPC round-trip (used by macOS IMKit / Linux frontends).
+    KeyEventWithPopup {
+        vkey: u16,
+        ch: Option<char>,
+        mods: u8,
+        pressed: bool,
+        caret: CaretRect,
+    },
     UpdateCaret(CaretRect),
     /// Preceding text immediately before the caret (up to ~12 chars) for true contextual N-gram/reranker disambiguation.
     SetContext(String),
@@ -170,6 +178,12 @@ pub enum DaemonResponse {
         handled: bool,
         preedit: String,
         commit_text: Option<String>,
+    },
+    KeyWithPopup {
+        handled: bool,
+        preedit: String,
+        commit_text: Option<String>,
+        popup: PopupModel,
     },
     Popup(PopupModel),
     Theme(ThemeModel),
@@ -209,6 +223,23 @@ impl DaemonRequest {
                 caret,
             } => format!(
                 "KEY\t{}\t{}\t{}\t{}\t{},{},{},{}\n",
+                vkey,
+                ch.map(|c| c as u32).unwrap_or(0),
+                mods,
+                if *pressed { 1 } else { 0 },
+                caret.x,
+                caret.y,
+                caret.width,
+                caret.height
+            ),
+            Self::KeyEventWithPopup {
+                vkey,
+                ch,
+                mods,
+                pressed,
+                caret,
+            } => format!(
+                "KEYP\t{}\t{}\t{}\t{}\t{},{},{},{}\n",
                 vkey,
                 ch.map(|c| c as u32).unwrap_or(0),
                 mods,
@@ -258,20 +289,30 @@ impl DaemonRequest {
                     pressed,
                 })
             }
-            "KEY" if parts.len() >= 6 => {
+            "KEY" | "KEYP" if parts.len() >= 6 => {
                 let vkey = parts[1].parse().ok()?;
                 let cp: u32 = parts[2].parse().ok()?;
                 let ch = if cp == 0 { None } else { char::from_u32(cp) };
                 let mods = parts[3].parse().ok()?;
                 let pressed = parts[4] == "1";
                 let caret = parse_caret(parts[5])?;
-                Some(Self::KeyEvent {
-                    vkey,
-                    ch,
-                    mods,
-                    pressed,
-                    caret,
-                })
+                if parts[0] == "KEYP" {
+                    Some(Self::KeyEventWithPopup {
+                        vkey,
+                        ch,
+                        mods,
+                        pressed,
+                        caret,
+                    })
+                } else {
+                    Some(Self::KeyEvent {
+                        vkey,
+                        ch,
+                        mods,
+                        pressed,
+                        caret,
+                    })
+                }
             }
             "CARET" if parts.len() >= 2 => Some(Self::UpdateCaret(parse_caret(parts[1])?)),
             "CTX" if parts.len() >= 2 => Some(Self::SetContext(wire_unesc(parts[1]))),
@@ -311,6 +352,23 @@ impl DaemonResponse {
                 if commit_text.is_some() { 1 } else { 0 },
                 commit_text.as_deref().map(wire_esc).unwrap_or_default()
             ),
+            Self::KeyWithPopup {
+                handled,
+                preedit,
+                commit_text,
+                popup,
+            } => {
+                let mut out = format!(
+                    "KEYPOP\t{}\t{}\t{}\t{}\t",
+                    if *handled { 1 } else { 0 },
+                    wire_esc(preedit),
+                    if commit_text.is_some() { 1 } else { 0 },
+                    commit_text.as_deref().map(wire_esc).unwrap_or_default()
+                );
+                popup.encode_fields_into(&mut out);
+                out.push('\n');
+                out
+            }
             Self::Popup(model) => model.encode_line(),
             Self::Theme(theme) => theme.encode_line(),
             Self::Status {
@@ -351,6 +409,19 @@ impl DaemonResponse {
                     None
                 },
             }),
+            "KEYPOP" if parts.len() >= 14 => {
+                let popup = PopupModel::decode_fields(&parts[5..])?;
+                Some(Self::KeyWithPopup {
+                    handled: parts[1] == "1",
+                    preedit: wire_unesc(parts[2]),
+                    commit_text: if parts[3] == "1" {
+                        Some(wire_unesc(parts[4]))
+                    } else {
+                        None
+                    },
+                    popup,
+                })
+            }
             "STATUS" if parts.len() >= 5 => Some(Self::Status {
                 chinese: parts[1] == "1",
                 chinese_punct: parts[2] == "1",
@@ -385,8 +456,17 @@ impl PopupModel {
     }
 
     pub fn encode_line(&self) -> String {
-        let mut out = format!(
-            "POPUP\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{},{},{},{}",
+        let mut out = String::from("POPUP\t");
+        self.encode_fields_into(&mut out);
+        out.push('\n');
+        out
+    }
+
+    fn encode_fields_into(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{},{},{},{}",
             if self.visible { 1 } else { 0 },
             wire_esc(&self.preedit),
             wire_esc(&self.language_badge),
@@ -410,8 +490,6 @@ impl PopupModel {
                 out.push_str(&wire_esc(cm));
             }
         }
-        out.push('\n');
-        out
     }
 
     pub fn decode_line(line: &str) -> Option<Self> {
@@ -420,23 +498,30 @@ impl PopupModel {
         if parts.len() < 10 || parts[0] != "POPUP" {
             return None;
         }
-        let visible = parts[1] == "1";
-        let preedit = wire_unesc(parts[2]);
-        let language_badge = wire_unesc(parts[3]);
-        let punct_badge = wire_unesc(parts[4]);
-        let highlighted = parts[5].parse().ok()?;
-        let page = parts[6].parse().ok()?;
-        let has_prev_page = parts[7] == "1";
-        let has_next_page = parts[8] == "1";
-        let caret = parse_caret(parts[9])?;
+        Self::decode_fields(&parts[1..])
+    }
+
+    fn decode_fields(fields: &[&str]) -> Option<Self> {
+        if fields.len() < 9 {
+            return None;
+        }
+        let visible = fields[0] == "1";
+        let preedit = wire_unesc(fields[1]);
+        let language_badge = wire_unesc(fields[2]);
+        let punct_badge = wire_unesc(fields[3]);
+        let highlighted = fields[4].parse().ok()?;
+        let page = fields[5].parse().ok()?;
+        let has_prev_page = fields[6] == "1";
+        let has_next_page = fields[7] == "1";
+        let caret = parse_caret(fields[8])?;
         let mut candidates = Vec::new();
-        for item in &parts[10..] {
-            let fields: Vec<&str> = item.splitn(3, '|').collect();
-            if fields.len() == 3 {
-                let comment = wire_unesc(fields[2]);
+        for item in &fields[9..] {
+            let parts: Vec<&str> = item.splitn(3, '|').collect();
+            if parts.len() == 3 {
+                let comment = wire_unesc(parts[2]);
                 candidates.push(CandidateItem {
-                    label: wire_unesc(fields[0]),
-                    text: wire_unesc(fields[1]),
+                    label: wire_unesc(parts[0]),
+                    text: wire_unesc(parts[1]),
                     comment: if comment.is_empty() { None } else { Some(comment) },
                 });
             }
@@ -638,6 +723,18 @@ mod tests {
                     height: 22,
                 },
             },
+            DaemonRequest::KeyEventWithPopup {
+                vkey: 0x41,
+                ch: Some('a'),
+                mods: 0,
+                pressed: true,
+                caret: CaretRect {
+                    x: 100,
+                    y: 200,
+                    width: 2,
+                    height: 22,
+                },
+            },
             DaemonRequest::UpdateCaret(CaretRect {
                 x: 10,
                 y: 20,
@@ -669,6 +766,32 @@ mod tests {
                 handled: true,
                 preedit: "wo'men".to_string(),
                 commit_text: Some("我们".to_string()),
+            },
+            DaemonResponse::KeyWithPopup {
+                handled: true,
+                preedit: "wo'men".to_string(),
+                commit_text: None,
+                popup: PopupModel {
+                    visible: true,
+                    preedit: "wo'men".to_string(),
+                    language_badge: "中".to_string(),
+                    punct_badge: "En".to_string(),
+                    candidates: vec![CandidateItem {
+                        label: "1".to_string(),
+                        text: "我们".to_string(),
+                        comment: None,
+                    }],
+                    highlighted: 0,
+                    page: 0,
+                    has_prev_page: false,
+                    has_next_page: false,
+                    caret: CaretRect {
+                        x: 10,
+                        y: 20,
+                        width: 2,
+                        height: 22,
+                    },
+                },
             },
             DaemonResponse::Theme(ThemeModel {
                 id: "fluent_dark".to_string(),

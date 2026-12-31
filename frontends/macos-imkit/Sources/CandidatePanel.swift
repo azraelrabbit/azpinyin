@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 
 struct PanelTheme {
     var id: String = "fluent_dark"
@@ -89,12 +90,14 @@ final class CandidatePanel: NSPanel {
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 76),
+            contentRect: NSRect(x: -10000, y: -10000, width: 280, height: 76),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         isFloatingPanel = true
+        isReleasedWhenClosed = false
+        animationBehavior = .none
         // Float cleanly above popUpMenu, Spotlight, and full-screen spaces
         level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         backgroundColor = .clear
@@ -138,28 +141,37 @@ final class CandidatePanel: NSPanel {
     }
 
     func updateFromWireLine(_ line: String, anchorRect: NSRect) {
-        toastWorkItem?.cancel()
-        toastWorkItem = nil
-
         let trimmed = line.trimmingCharacters(in: .newlines)
         let parts = trimmed.split(separator: "\t", omittingEmptySubsequences: false)
         guard parts.count >= 10, parts[0] == "POPUP" else {
             hidePanel()
             return
         }
-        let visible = parts[1] == "1"
+        updateFromPopupParts(parts.dropFirst(1), anchorRect: anchorRect)
+    }
+
+    func updateFromPopupParts(_ fields: ArraySlice<Substring>, anchorRect: NSRect) {
+        toastWorkItem?.cancel()
+        toastWorkItem = nil
+
+        guard fields.count >= 9 else {
+            hidePanel()
+            return
+        }
+        let base = fields.startIndex
+        let visible = fields[base] == "1"
         if !visible {
             hidePanel()
             return
         }
-        let preedit = wireUnesc(String(parts[2]))
-        let badge = "\(wireUnesc(String(parts[3]))) · \(wireUnesc(String(parts[4])))"
-        let highlighted = Int(parts[5]) ?? 0
-        let hasPrevPage = parts[7] == "1"
-        let hasNextPage = parts[8] == "1"
+        let preedit = wireUnesc(String(fields[base + 1]))
+        let badge = "\(wireUnesc(String(fields[base + 2]))) · \(wireUnesc(String(fields[base + 3])))"
+        let highlighted = Int(fields[base + 4]) ?? 0
+        let hasPrevPage = fields[base + 6] == "1"
+        let hasNextPage = fields[base + 7] == "1"
 
         var items: [(String, String, String)] = []
-        for rawItem in parts.dropFirst(10) {
+        for rawItem in fields.dropFirst(9) {
             let f = rawItem.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
             if f.count == 3 {
                 items.append((wireUnesc(String(f[0])), wireUnesc(String(f[1])), wireUnesc(String(f[2]))))
@@ -172,7 +184,10 @@ final class CandidatePanel: NSPanel {
         }
 
         let effectiveAnchor: NSRect
-        if anchorRect.origin.x == 0 && anchorRect.origin.y == 0 && anchorRect.size.width == 0 && anchorRect.size.height == 0 {
+        if !anchorRect.origin.x.isFinite || !anchorRect.origin.y.isFinite
+            || (anchorRect.origin.x == 0 && anchorRect.origin.y == 0)
+            || (anchorRect.origin.x == 0 && anchorRect.size.width == 0 && anchorRect.size.height == 0)
+        {
             let pt = NSEvent.mouseLocation
             effectiveAnchor = NSRect(x: pt.x, y: pt.y, width: 2, height: 22)
         } else {
@@ -210,7 +225,15 @@ final class CandidatePanel: NSPanel {
             }
         }
 
-        setFrame(NSRect(origin: origin, size: size), display: true)
+        let sizeChanged = frame.size != size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setFrame(NSRect(origin: origin, size: size), display: false, animate: false)
+        contentViewBox.displayIfNeeded()
+        CATransaction.commit()
+        if sizeChanged {
+            invalidateShadow()
+        }
         orderFrontRegardless()
 
         // Mode Toast (visible with 0 candidates): auto-hide cleanly after 850ms

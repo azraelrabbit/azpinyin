@@ -7,12 +7,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-#[cfg(windows)]
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,18 +43,112 @@ enum UiCommand {
 static ACTIVE_TSF_HWND: AtomicU64 = AtomicU64::new(0);
 static CTRL_SPACE_ENABLED: AtomicBool = AtomicBool::new(true);
 static ENGINE_COMPOSING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(windows))]
+#[allow(dead_code)]
+static UI_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+const WM_AZPINYIN_WAKE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+/// Thin wrapper around `mpsc::Sender<UiCommand>` that immediately wakes the Windows UI message loop
+/// via `PostThreadMessageW` (< 0.1 ms latency, eliminating the old 4–15 ms timer-poll sleep).
+#[derive(Clone)]
+struct UiSender {
+    tx: Sender<UiCommand>,
+}
+
+impl UiSender {
+    fn new(tx: Sender<UiCommand>) -> Self {
+        Self { tx }
+    }
+
+    fn send(&self, cmd: UiCommand) -> Result<(), mpsc::SendError<UiCommand>> {
+        let res = self.tx.send(cmd);
+        #[cfg(windows)]
+        if res.is_ok() {
+            let tid = UI_THREAD_ID.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        tid,
+                        WM_AZPINYIN_WAKE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            }
+        }
+        res
+    }
+}
+
+/// Coalescing asynchronous background writer for `user_dict.tsv`.
+/// Keeps `File::sync_all()` (`F_FULLFSYNC` on macOS APFS, which can block 20–120 ms) completely
+/// off the synchronous Space-commit keystroke hot path while preserving atomic crash safety.
+struct AsyncUserDictSaver {
+    slot: Arc<(Mutex<(Option<UserDict>, bool)>, Condvar)>,
+}
+
+impl AsyncUserDictSaver {
+    fn spawn(path: PathBuf) -> Self {
+        let slot = Arc::new((Mutex::new((None::<UserDict>, false)), Condvar::new()));
+        let bg = Arc::clone(&slot);
+        let _ = thread::Builder::new()
+            .name("userdict-saver".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let next = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.0.is_none() && !guard.1 {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let taken = guard.0.take();
+                        let done = guard.1;
+                        (taken, done)
+                    };
+                    if let Some(dict) = next.0 {
+                        let _ = dict.save_tsv(&path);
+                    }
+                    if next.1 {
+                        break;
+                    }
+                }
+            });
+        Self { slot }
+    }
+
+    fn schedule(&self, dict: UserDict) {
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Some(dict);
+        cvar.notify_one();
+    }
+}
+
+impl Drop for AsyncUserDictSaver {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = true;
+        cvar.notify_one();
+    }
+}
 
 struct DaemonState {
     engine: Engine,
     config_path: PathBuf,
     user_dict_path: PathBuf,
+    user_dict_saver: Option<AsyncUserDictSaver>,
     cli_gram_arg: Option<PathBuf>,
     active_gram_sig: Option<(PathBuf, u64, u128)>,
     current_theme: Theme,
     pending_toast: Option<PopupModel>,
     last_caret: CaretRect,
     commits_since_save: usize,
-    ui_tx: Sender<UiCommand>,
+    ui_tx: UiSender,
 }
 
 impl DaemonState {
@@ -286,154 +379,196 @@ impl DaemonState {
                 mods,
                 pressed,
                 caret,
-            } => {
-                if caret.width > 0 || caret.height > 0 || caret.x != 0 || caret.y != 0 {
-                    self.last_caret = caret;
-                }
-                // Undo immediately-preceding self-learning boost on idle Backspace (needed on macOS IMKit which skips TestKey)
-                if vkey == 0x08 && pressed && mods == 0 && !self.engine.is_composing() {
-                    let _ = self.engine.on_idle_backspace();
-                }
-                let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
-                    return DaemonResponse::KeyResult {
-                        handled: false,
-                        preedit: String::new(),
-                        commit_text: None,
-                    };
-                };
+            } => self.process_key_request(vkey, ch, mods, pressed, caret, false),
+            DaemonRequest::KeyEventWithPopup {
+                vkey,
+                ch,
+                mods,
+                pressed,
+                caret,
+            } => self.process_key_request(vkey, ch, mods, pressed, caret, true),
+        }
+    }
 
-                // Solo Ctrl+Shift chord release sent from TSF / IMKit triggers ToggleLanguage cleanly
-                // without conflicting with Shift+letter/symbol or macOS system Ctrl+Space.
-                if !pressed
-                    && mods == (MOD_CTRL | MOD_SHIFT)
-                    && matches!(
-                        ev.code,
-                        KeyCode::LeftShift
-                            | KeyCode::RightShift
-                            | KeyCode::LeftCtrl
-                            | KeyCode::RightCtrl
-                    )
-                {
-                    if let Some(action) = self.engine.keymap.ctrl_shift_action {
-                        let prev_state = self.engine.state_mgr.current();
-                        let out = self.engine.trigger_action(action);
-                        let next_state = out.snapshot.state;
-                        if next_state != prev_state {
-                            let status = mode_toast_popup(&out.snapshot, self.last_caret);
-                            self.pending_toast = Some(status.clone());
-                            let _ = self
-                                .ui_tx
-                                .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
-                        } else {
-                            self.pending_toast = None;
-                            let _ = self.ui_tx.send(UiCommand::Hide);
-                        }
-                        return DaemonResponse::KeyResult {
-                            handled: true,
-                            preedit: out.snapshot.preedit,
-                            commit_text: out.commit_text,
-                        };
-                    }
-                    return DaemonResponse::KeyResult {
-                        handled: false,
-                        preedit: String::new(),
-                        commit_text: None,
-                    };
+    fn process_key_request(
+        &mut self,
+        vkey: u16,
+        ch: Option<char>,
+        mods: u8,
+        pressed: bool,
+        caret: CaretRect,
+        include_popup: bool,
+    ) -> DaemonResponse {
+        let wrap_response = |handled: bool,
+                             preedit: String,
+                             commit_text: Option<String>,
+                             popup: PopupModel| {
+            if include_popup {
+                DaemonResponse::KeyWithPopup {
+                    handled,
+                    preedit,
+                    commit_text,
+                    popup,
                 }
-
-                // Solo Shift/Ctrl-tap release sent from TSF / IMKit triggers ToggleLanguage cleanly
-                if !pressed
-                    && matches!(
-                        ev.code,
-                        KeyCode::LeftShift
-                            | KeyCode::RightShift
-                            | KeyCode::LeftCtrl
-                            | KeyCode::RightCtrl
-                    )
-                {
-                    if self.engine.keymap.tap_modifier_bindings.contains_key(&ev.code) {
-                        let prev_state = self.engine.state_mgr.current();
-                        let _ = self.engine.process_key(KeyEvent {
-                            code: ev.code,
-                            modifiers: Modifiers::NONE,
-                            pressed: true,
-                        });
-                        let out = self.engine.process_key(KeyEvent {
-                            code: ev.code,
-                            modifiers: Modifiers::NONE,
-                            pressed: false,
-                        });
-                        let next_state = out.snapshot.state;
-                        if next_state != prev_state {
-                            let status = mode_toast_popup(&out.snapshot, self.last_caret);
-                            self.pending_toast = Some(status.clone());
-                            let _ = self
-                                .ui_tx
-                                .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
-                        } else {
-                            self.pending_toast = None;
-                            let _ = self.ui_tx.send(UiCommand::Hide);
-                        }
-                        return DaemonResponse::KeyResult {
-                            handled: true,
-                            preedit: out.snapshot.preedit,
-                            commit_text: out.commit_text,
-                        };
-                    }
-                    return DaemonResponse::KeyResult {
-                        handled: false,
-                        preedit: String::new(),
-                        commit_text: None,
-                    };
+            } else {
+                DaemonResponse::KeyResult {
+                    handled,
+                    preedit,
+                    commit_text,
                 }
+            }
+        };
 
+        if caret.width > 0 || caret.height > 0 || caret.x != 0 || caret.y != 0 {
+            self.last_caret = caret;
+        }
+        // Undo immediately-preceding self-learning boost on idle Backspace (needed on macOS IMKit which skips TestKey)
+        if vkey == 0x08 && pressed && mods == 0 && !self.engine.is_composing() {
+            let _ = self.engine.on_idle_backspace();
+        }
+        let Some(ev) = translate_vkey(vkey, ch, mods, pressed) else {
+            return wrap_response(false, String::new(), None, PopupModel::hidden());
+        };
+
+        // Solo Ctrl+Shift chord release sent from TSF / IMKit triggers ToggleLanguage cleanly
+        // without conflicting with Shift+letter/symbol or macOS system Ctrl+Space.
+        if !pressed
+            && mods == (MOD_CTRL | MOD_SHIFT)
+            && matches!(
+                ev.code,
+                KeyCode::LeftShift
+                    | KeyCode::RightShift
+                    | KeyCode::LeftCtrl
+                    | KeyCode::RightCtrl
+            )
+        {
+            if let Some(action) = self.engine.keymap.ctrl_shift_action {
                 let prev_state = self.engine.state_mgr.current();
-                let out = self.engine.process_key(ev);
-                if pressed && !out.handled && !self.engine.is_composing() {
-                    let eff_ch = ch.or_else(|| {
-                        if mods == 0 && (0x30..=0x39).contains(&vkey) {
-                            Some((vkey as u8) as char)
-                        } else {
-                            None
-                        }
-                    });
-                    self.engine.note_idle_passthrough_key(eff_ch);
-                }
-                if out.commit_text.is_some() {
-                    self.commits_since_save += 1;
-                    if self.commits_since_save >= 5 {
-                        let _ = self.engine.user_dict.save_tsv(&self.user_dict_path);
-                        self.commits_since_save = 0;
-                    }
-                }
-
-                ENGINE_COMPOSING.store(out.snapshot.is_composing, Ordering::Relaxed);
-                if out.snapshot.is_composing {
-                    self.pending_toast = None;
-                    let popup = snapshot_to_popup(&out.snapshot, self.last_caret);
-                    let _ = self.ui_tx.send(UiCommand::Update(popup));
-                } else if out.snapshot.state != prev_state {
-                    println!(
-                        "[daemon] mode -> {:?} / {:?}",
-                        out.snapshot.state.language, out.snapshot.state.punctuation
-                    );
+                let out = self.engine.trigger_action(action);
+                let next_state = out.snapshot.state;
+                let popup = if next_state != prev_state {
                     let status = mode_toast_popup(&out.snapshot, self.last_caret);
-                    self.pending_toast = Some(status.clone());
+                    if !include_popup {
+                        self.pending_toast = Some(status.clone());
+                    } else {
+                        self.pending_toast = None;
+                    }
                     let _ = self
                         .ui_tx
-                        .send(UiCommand::FlashStatus(status, Duration::from_millis(850)));
+                        .send(UiCommand::FlashStatus(status.clone(), Duration::from_millis(850)));
+                    status
                 } else {
                     self.pending_toast = None;
                     let _ = self.ui_tx.send(UiCommand::Hide);
-                }
+                    PopupModel::hidden()
+                };
+                return wrap_response(true, out.snapshot.preedit, out.commit_text, popup);
+            }
+            return wrap_response(false, String::new(), None, PopupModel::hidden());
+        }
 
-                DaemonResponse::KeyResult {
-                    handled: out.handled,
-                    preedit: out.snapshot.preedit,
-                    commit_text: out.commit_text,
+        // Solo Shift/Ctrl-tap release sent from TSF / IMKit triggers ToggleLanguage cleanly
+        if !pressed
+            && matches!(
+                ev.code,
+                KeyCode::LeftShift
+                    | KeyCode::RightShift
+                    | KeyCode::LeftCtrl
+                    | KeyCode::RightCtrl
+            )
+        {
+            if self.engine.keymap.tap_modifier_bindings.contains_key(&ev.code) {
+                let prev_state = self.engine.state_mgr.current();
+                let _ = self.engine.process_key(KeyEvent {
+                    code: ev.code,
+                    modifiers: Modifiers::NONE,
+                    pressed: true,
+                });
+                let out = self.engine.process_key(KeyEvent {
+                    code: ev.code,
+                    modifiers: Modifiers::NONE,
+                    pressed: false,
+                });
+                let next_state = out.snapshot.state;
+                let popup = if next_state != prev_state {
+                    let status = mode_toast_popup(&out.snapshot, self.last_caret);
+                    if !include_popup {
+                        self.pending_toast = Some(status.clone());
+                    } else {
+                        self.pending_toast = None;
+                    }
+                    let _ = self
+                        .ui_tx
+                        .send(UiCommand::FlashStatus(status.clone(), Duration::from_millis(850)));
+                    status
+                } else {
+                    self.pending_toast = None;
+                    let _ = self.ui_tx.send(UiCommand::Hide);
+                    PopupModel::hidden()
+                };
+                return wrap_response(true, out.snapshot.preedit, out.commit_text, popup);
+            }
+            return wrap_response(false, String::new(), None, PopupModel::hidden());
+        }
+
+        let prev_state = self.engine.state_mgr.current();
+        let out = self.engine.process_key(ev);
+        if pressed && !out.handled && !self.engine.is_composing() {
+            let eff_ch = ch.or_else(|| {
+                if mods == 0 && (0x30..=0x39).contains(&vkey) {
+                    Some((vkey as u8) as char)
+                } else {
+                    None
                 }
+            });
+            self.engine.note_idle_passthrough_key(eff_ch);
+        }
+        if out.commit_text.is_some() {
+            self.commits_since_save += 1;
+            if self.commits_since_save >= 5 {
+                if let Some(ref saver) = self.user_dict_saver {
+                    saver.schedule(self.engine.user_dict.clone());
+                } else {
+                    let _ = self.engine.user_dict.save_tsv(&self.user_dict_path);
+                }
+                self.commits_since_save = 0;
             }
         }
+
+        ENGINE_COMPOSING.store(out.snapshot.is_composing, Ordering::Relaxed);
+        let popup = if out.snapshot.is_composing {
+            self.pending_toast = None;
+            let p = snapshot_to_popup(&out.snapshot, self.last_caret);
+            let _ = self.ui_tx.send(UiCommand::Update(p.clone()));
+            p
+        } else if out.snapshot.state != prev_state {
+            println!(
+                "[daemon] mode -> {:?} / {:?}",
+                out.snapshot.state.language, out.snapshot.state.punctuation
+            );
+            let status = mode_toast_popup(&out.snapshot, self.last_caret);
+            if !include_popup {
+                self.pending_toast = Some(status.clone());
+            } else {
+                self.pending_toast = None;
+            }
+            let _ = self
+                .ui_tx
+                .send(UiCommand::FlashStatus(status.clone(), Duration::from_millis(850)));
+            status
+        } else {
+            self.pending_toast = None;
+            let _ = self.ui_tx.send(UiCommand::Hide);
+            let (lang, punct) = state_badges(&out.snapshot);
+            PopupModel {
+                visible: false,
+                language_badge: lang,
+                punct_badge: punct,
+                ..PopupModel::hidden()
+            }
+        };
+
+        wrap_response(out.handled, out.snapshot.preedit, out.commit_text, popup)
     }
 }
 
@@ -1012,12 +1147,15 @@ fn main() {
     cfg.apply_to_engine(&mut engine);
     CTRL_SPACE_ENABLED.store(cfg.toggle_lang_ctrl_space, Ordering::Relaxed);
 
-    let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
+    let (raw_ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
+    let ui_tx = UiSender::new(raw_ui_tx);
     let hook_ui_tx = ui_tx.clone();
+    let user_dict_saver = Some(AsyncUserDictSaver::spawn(user_dict_path.clone()));
     let state = Arc::new(Mutex::new(DaemonState {
         engine,
         config_path,
         user_dict_path,
+        user_dict_saver,
         cli_gram_arg: gram_arg,
         active_gram_sig,
         current_theme: initial_theme.clone(),
@@ -1044,7 +1182,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-static HOOK_TX: std::sync::OnceLock<Mutex<Option<Sender<UiCommand>>>> = std::sync::OnceLock::new();
+static HOOK_TX: std::sync::OnceLock<Mutex<Option<UiSender>>> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
 unsafe extern "system" fn ctrl_space_ll_hook(
@@ -1096,14 +1234,16 @@ unsafe extern "system" fn ctrl_space_ll_hook(
 fn run_windows_ui_loop(
     initial_theme: Theme,
     ui_rx: Receiver<UiCommand>,
-    hook_ui_tx: Sender<UiCommand>,
+    hook_ui_tx: UiSender,
     state: Arc<Mutex<DaemonState>>,
 ) {
     use azpinyin_ui_win::PopupAction;
     use tray::{SystemTray, TrayAction, TrayStatus};
     use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        GetCursorPos, MsgWaitForMultipleObjectsEx, SetWindowsHookExW, UnhookWindowsHookEx,
+        MWMO_INPUTAVAILABLE, QS_ALLINPUT, WH_KEYBOARD_LL,
     };
 
     let snapshot_tray_status = |st: &Arc<Mutex<DaemonState>>| -> TrayStatus {
@@ -1127,6 +1267,8 @@ fn run_windows_ui_loop(
 
     let _ = HOOK_TX.set(Mutex::new(Some(hook_ui_tx)));
     let kb_hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ctrl_space_ll_hook), None, 0) }.ok();
+    // Publish UI_THREAD_ID only after CreateWindowExW has initialized this thread's Win32 message queue.
+    UI_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
 
     println!(
         "[daemon] Ready on Named Pipe {} (Direct2D UI + Taskbar Menu Host + Ctrl+Space hook active)",
@@ -1136,6 +1278,10 @@ fn run_windows_ui_loop(
     let mut toast_deadline: Option<Instant> = None;
 
     loop {
+        // Pump Win32 messages BEFORE draining `ui_rx` so a `WM_AZPINYIN_WAKE` posted right after
+        // `ui_rx.try_recv()` returns Empty is never consumed before `MsgWaitForMultipleObjectsEx`.
+        popup.pump_messages();
+
         while let Ok(cmd) = ui_rx.try_recv() {
             match cmd {
                 UiCommand::Update(model) => {
@@ -1195,7 +1341,6 @@ fn run_windows_ui_loop(
                 popup.hide();
             }
         }
-        popup.pump_messages();
 
         // Forward zero-focus-steal mouse clicks on candidate items / pager arrows via synthetic VK
         for act in popup.drain_actions() {
@@ -1219,7 +1364,6 @@ fn run_windows_ui_loop(
         }
 
         if let Some(t) = tray_icon.as_mut() {
-            t.update_status(snapshot_tray_status(&state));
             for act in t.drain_actions() {
                 match act {
                     TrayAction::OpenSettings => spawn_native_settings(&state),
@@ -1268,6 +1412,7 @@ fn run_windows_ui_loop(
                         if let Some(h) = kb_hook {
                             let _ = unsafe { UnhookWindowsHookEx(h) };
                         }
+                        UI_THREAD_ID.store(0, Ordering::Release);
                         drop(tray_icon);
                         return;
                     }
@@ -1275,7 +1420,19 @@ fn run_windows_ui_loop(
             }
         }
 
-        thread::sleep(Duration::from_millis(4));
+        // Event-driven sleep: wakes in < 0.1 ms on any UiCommand (`PostThreadMessageW`),
+        // mouse click, keyboard hook, or tray message; wakes precisely at `toast_deadline` to hide Mode Toast.
+        let wait_ms: u32 = if let Some(deadline) = toast_deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            rem.as_millis().min(1000) as u32
+        } else {
+            5000
+        };
+        if wait_ms > 0 {
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
     }
 }
 
@@ -1414,17 +1571,43 @@ mod unix_ipc {
             thread::spawn(prewarm_macos_imkit);
         }
 
+        use std::os::unix::io::AsRawFd;
+
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        #[cfg(target_os = "macos")]
+        type NfdsT = u32;
+        #[cfg(not(target_os = "macos"))]
+        type NfdsT = usize;
+        const POLLIN: i16 = 0x0001;
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+        }
+
+        let listen_fd = listener.as_raw_fd();
         while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+            let mut pfd = PollFd {
+                fd: listen_fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { poll(&mut pfd, 1, 100) };
+            if prc <= 0 {
+                continue;
+            }
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let st = Arc::clone(&state);
                     thread::spawn(move || handle_unix_client(stream, st));
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                    continue;
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     eprintln!("[daemon] Unix accept error: {e}");
                     thread::sleep(Duration::from_millis(20));
@@ -1622,6 +1805,7 @@ mod tests {
             engine,
             config_path: PathBuf::from("nonexistent.toml"),
             user_dict_path: std::env::temp_dir().join("azpinyin_daemon_test_ud.tsv"),
+            user_dict_saver: None,
             cli_gram_arg: None,
             active_gram_sig: None,
             current_theme: Theme::fluent_dark(),
@@ -1633,7 +1817,7 @@ mod tests {
                 height: 20,
             },
             commits_since_save: 0,
-            ui_tx: tx,
+            ui_tx: UiSender::new(tx),
         };
 
         // Notepad window 1 -> Chinese mode
@@ -1717,6 +1901,51 @@ mod tests {
         match st.handle_request(DaemonRequest::GetPopup) {
             DaemonResponse::Popup(p) => assert!(!p.visible),
             other => panic!("expected hidden popup, got {other:?}"),
+        }
+
+        // Verify combined KeyEventWithPopup (single round-trip for macOS IMKit)
+        let _ = st.handle_request(DaemonRequest::ToggleLanguage); // back to Chinese
+        match st.handle_request(DaemonRequest::KeyEventWithPopup {
+            vkey: 0x4E,
+            ch: Some('n'),
+            mods: 0,
+            pressed: true,
+            caret: CaretRect::default(),
+        }) {
+            DaemonResponse::KeyWithPopup {
+                handled,
+                preedit,
+                commit_text,
+                popup,
+            } => {
+                assert!(handled);
+                assert_eq!(preedit, "n");
+                assert!(commit_text.is_none());
+                assert!(popup.visible);
+                assert!(!popup.candidates.is_empty());
+            }
+            other => panic!("expected KeyWithPopup, got {other:?}"),
+        }
+        // Space commits and immediately returns hidden popup in the same response
+        match st.handle_request(DaemonRequest::KeyEventWithPopup {
+            vkey: 0x20,
+            ch: Some(' '),
+            mods: 0,
+            pressed: true,
+            caret: CaretRect::default(),
+        }) {
+            DaemonResponse::KeyWithPopup {
+                handled,
+                preedit,
+                commit_text,
+                popup,
+            } => {
+                assert!(handled);
+                assert!(preedit.is_empty());
+                assert!(commit_text.is_some());
+                assert!(!popup.visible);
+            }
+            other => panic!("expected KeyWithPopup commit, got {other:?}"),
         }
     }
 }

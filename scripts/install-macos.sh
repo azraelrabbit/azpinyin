@@ -158,6 +158,7 @@ swiftc \
   -framework Carbon \
   -framework Cocoa \
   -framework InputMethodKit \
+  -framework QuartzCore \
   "$ROOT_DIR/frontends/macos-imkit/Sources/AzPinyinController.swift" \
   "$ROOT_DIR/frontends/macos-imkit/Sources/CandidatePanel.swift" \
   -o "$APP_DIR/Contents/MacOS/AzPinyin"
