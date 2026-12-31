@@ -1,6 +1,6 @@
 # azpinyin
 
-一款用 Rust 从零构建的轻量、离线、跨平台中文拼音输入法（Windows 已可主力使用，macOS 提供完整原生 IMKit + WKWebView 前端），专注**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级状态记忆、自定义快捷键与极低资源占用**。
+一款用 Rust 从零构建的轻量、离线、跨平台中文拼音输入法（Windows 与 macOS 均已可主力使用，下一步推进 Linux 版测试与适配），专注**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级状态记忆、自定义快捷键与极低资源占用**。
 
 ---
 
@@ -153,9 +153,26 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUse
 
 ## macOS 安装包制作与安装 / 卸载
 
-> 需在 macOS 主机运行，仅依赖 Rust 工具链与系统自带 Xcode Command Line Tools（提供 `swiftc`、`codesign`、`pkgbuild`、`productbuild`，零第三方打包工具依赖）。
+### 1. 直接安装预编译 Release（推荐，免 `xattr` / Gatekeeper 拦截）
 
-### 1. 原生 `.pkg` 图形安装包（推荐给最终用户）
+由于开源版暂未购买付费 Apple Developer ID（99 美元/年）进行苹果公证，浏览器直接下载 `.pkg` 会被系统写入 `com.apple.quarantine` 隔离属性并触发 Gatekeeper 拦截。推荐通过终端一键脚本安装（`curl` 下载不带隔离属性，自动校验 `SHA256SUMS.txt` 并完成安装）：
+
+```bash
+# 一键下载最新 Release 并完成系统级安装（免手动 xattr）
+curl -fsSL https://raw.githubusercontent.com/azraelrabbit/azpinyin/master/scripts/install-macos-release.sh | bash
+
+# 如更偏好原生图形安装向导（同样无 Gatekeeper 拦截）：
+curl -fsSL https://raw.githubusercontent.com/azraelrabbit/azpinyin/master/scripts/install-macos-release.sh | bash -s -- --gui
+
+# 国内网络可使用 GitHub 镜像加速：
+curl -fsSL https://raw.githubusercontent.com/azraelrabbit/azpinyin/master/scripts/install-macos-release.sh | bash -s -- --mirror https://ghfast.top/
+```
+
+如果选择从浏览器手动下载 `.pkg`：双击提示「Apple 无法验证」后点击 **完成**，前往 **系统设置 → 隐私与安全性** 最底部点击 **仍要打开** 即可图形化继续安装（无需敲 `xattr` 命令）。
+
+### 2. 本地制作原生 `.pkg` 图形安装包
+
+> 需在 macOS 主机运行，仅依赖 Rust 工具链与系统自带 Xcode Command Line Tools（提供 `swiftc`、`codesign`、`pkgbuild`、`productbuild`，零第三方打包工具依赖）。
 
 ```bash
 # 生成双击即可安装的原生 macOS 中文图形安装包（dist/azpinyin-0.1.0-macos-<arch>.pkg）
@@ -170,9 +187,7 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUse
 
 `.pkg` 安装器会将输入法部署到系统级 `/Library/Input Methods/AzPinyin.app` 与 `/Library/Application Support/azpinyin/`，写入系统级 `/Library/LaunchAgents/dev.azpinyin.daemon.plist`（在每个登录用户的 Aqua 桌面会话中自动启动并由 `launchd` `KeepAlive=true` 服务级保活，且 IMKit 端自带断连自愈拉起），安装结束时自动调用 `TISRegisterInputSource` 注册并启用输入法（免注销），各用户个人配置与自学习词库仍独立保存在 `~/Library/Application Support/azpinyin/`。卸载命令：`sudo "/Library/Application Support/azpinyin/uninstall.sh"`（加 `--purge` 同时清除个人数据）。
 
-> **macOS 首次打开未公证 `.pkg` 提示**：由于开源自编译包未附带付费 Apple Developer ID 公证，双击若提示“Apple 无法验证”，点击「完成」后到 **系统设置 → 隐私与安全性 → 仍要打开**，或终端运行 `xattr -d com.apple.quarantine ~/Downloads/azpinyin-*.pkg && open ~/Downloads/azpinyin-*.pkg` 即可正常安装。
-
-### 2. 开发期一键编译、安装与卸载（用户级目录）
+### 3. 开发期一键编译、安装与卸载（用户级目录）
 
 ```bash
 # 一键编译并安装（默认 dev profile 已启用 opt-level=2 节省磁盘；加 --release 可启用 LTO + strip）
@@ -203,7 +218,8 @@ powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -PurgeUse
 | 运行模式 | `config.toml` 与 `user_dict.tsv` 路径 | 词典 / `.gram` 路径 |
 | :--- | :--- | :--- |
 | Windows 安装版（`Program Files`） | `%APPDATA%\azpinyin\` | `C:\Program Files\azpinyin\data\` |
-| macOS 安装版（`install-macos.sh`） | `~/Library/Application Support/azpinyin/` | `~/Library/Application Support/azpinyin/data/` |
+| macOS 安装版（`.pkg` 系统级） | `~/Library/Application Support/azpinyin/` | `/Library/Application Support/azpinyin/data/` |
+| macOS 开发安装版（`install-macos.sh`） | `~/Library/Application Support/azpinyin/` | `~/Library/Application Support/azpinyin/data/` |
 | 本地开发运行（`target/debug/`） | `<repo>/data/` | `<repo>/data/` |
 
 ---
@@ -231,10 +247,10 @@ cargo run -p azpinyin-cli -- --dict data/azpinyin.azdict --gram data/raw/wanxian
 
 ---
 
-## 后续可选演进
+## 后续规划与演进
 
+- **Linux 版测试与前端适配（下一阶段重点）**：基于已就绪的 Linux `mmap` 零拷贝词库/模型加载与 Unix Domain Socket 后台守护进程，推进 Linux 实机测试与 Fcitx5 / IBus 输入法前端集成、Wayland/X11 候选窗体验及发行版打包。
 - **可选端侧轻量神经重排插件**：基于已预留的 `Reranker` trait，以“默认关闭 + 80–120 ms 防抖异步 + 纯 CPU INT8 + 空闲自动卸载”方式接入轻量本地 ONNX 重排模型。
-- **macOS 实机验证与调优**：在 macOS 上实测 IMKit 候选窗跟随、全屏应用兼容与设置中心体验。
 
 ---
 

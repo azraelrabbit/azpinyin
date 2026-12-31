@@ -214,15 +214,17 @@ swiftc \
   "$ROOT_DIR/frontends/macos-imkit/Sources/SettingsApp.swift" \
   -o "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
 
-# 代码签名（默认 ad-hoc，可传 --sign-app 使用 Developer ID Application 证书签名）
+# 代码签名（默认 ad-hoc，可传 --sign-app 使用 Developer ID Application 证书签名；由内向外逐层签名）
 if [[ "$SIGN_APP" == "-" ]]; then
   codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-daemon"
   codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-settings"
-  codesign --force --deep --sign - "$APP_DIR"
+  codesign --force --sign - "$SETTINGS_APP"
+  codesign --force --sign - "$APP_DIR"
 else
   codesign --force --options runtime --timestamp --sign "$SIGN_APP" "$SUPPORT_DIR/bin/azpinyin-daemon"
   codesign --force --options runtime --timestamp --sign "$SIGN_APP" "$SUPPORT_DIR/bin/azpinyin-settings"
-  codesign --force --options runtime --timestamp --deep --sign "$SIGN_APP" "$APP_DIR"
+  codesign --force --options runtime --timestamp --sign "$SIGN_APP" "$SETTINGS_APP"
+  codesign --force --options runtime --timestamp --sign "$SIGN_APP" "$APP_DIR"
 fi
 
 # 写入系统级 LaunchAgent（每个登录用户独立在 Aqua 桌面会话运行 + KeepAlive 崩溃自启）

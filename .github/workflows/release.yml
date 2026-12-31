@@ -299,6 +299,24 @@ jobs:
           tag_name: v${{ needs.build-dict.outputs.version }}
           name: azpinyin v${{ needs.build-dict.outputs.version }}
           generate_release_notes: true
+          body: |
+            ### macOS 安装指南
+
+            由于当前开源版未附带付费 Apple Developer ID 公证，推荐使用**方式一**一键安装（终端下载不带浏览器隔离属性，免 Gatekeeper 拦截、无需手动敲 `xattr`）：
+
+            - **方式一：终端一键下载安装（推荐）**
+              ```bash
+              curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/install-macos-release.sh | bash -s -- --version v${{ needs.build-dict.outputs.version }}
+              ```
+              *(喜欢图形向导可在末尾加 `--gui`；国内网络可加 `--mirror https://ghfast.top/`)*
+
+            - **方式二：手动下载下方 `.pkg` 图形安装**
+              1. 双击 `.pkg`，若系统提示「Apple 无法验证」，点击 **完成**；
+              2. 打开 **系统设置 → 隐私与安全性**，滑到最底部点击 **仍要打开**，输入密码即可继续安装。
+
+            ### Windows 安装指南
+
+            直接下载下方 `azpinyin-Setup-${{ needs.build-dict.outputs.version }}-x64.exe` 双击按向导安装即可。
           files: |
             release-assets/*
             THIRD_PARTY_NOTICES.md
