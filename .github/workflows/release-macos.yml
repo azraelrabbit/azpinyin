@@ -1,0 +1,199 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "macos-v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-increment SemVer (patch | minor | major | custom)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit version when bump=custom (e.g. 0.2.0)"
+        required: false
+        type: string
+      include_gram:
+        description: "Bundle 366 MB Wanxiang .gram inside .pkg"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Publish GitHub Release (macos-v<version>)"
+        required: false
+        default: true
+        type: boolean
+      update_latest:
+        description: "Also sync canonical download asset to rolling 'latest' release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dict:
+    uses: ./.github/workflows/_build-dict.yml
+    with:
+      tag_prefix: "macos-v"
+      bump: ${{ inputs.bump || 'patch' }}
+      custom_version: ${{ inputs.custom_version || '' }}
+      include_gram: ${{ inputs.include_gram || false }}
+
+  build-macos:
+    name: Build macOS Installer (.pkg)
+    needs: dict
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Import Apple Developer signing certificates (if secrets configured)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        shell: bash
+        run: |
+          if [[ -z "$MACOS_CERT_P12_BASE64" ]]; then
+            echo "No Apple Developer certificate secret configured; using ad-hoc codesign."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/azpinyin-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Build macOS .pkg installer
+        env:
+          MACOS_SIGN_APP_ID: ${{ secrets.MACOS_SIGN_APP_ID }}
+          MACOS_SIGN_PKG_ID: ${{ secrets.MACOS_SIGN_PKG_ID }}
+        shell: bash
+        run: |
+          chmod +x scripts/build-macos-pkg.sh scripts/uninstall-macos.sh
+          PKG_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
+            PKG_ARGS+=(--include-gram)
+          fi
+          if [[ -n "$MACOS_SIGN_APP_ID" ]]; then
+            PKG_ARGS+=(--sign-app "$MACOS_SIGN_APP_ID")
+          fi
+          if [[ -n "$MACOS_SIGN_PKG_ID" ]]; then
+            PKG_ARGS+=(--sign-pkg "$MACOS_SIGN_PKG_ID")
+          fi
+          ./scripts/build-macos-pkg.sh "${PKG_ARGS[@]}"
+
+      - name: Upload macOS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/azpinyin-*.pkg
+
+  publish-macos:
+    name: Publish macOS Release
+    needs: [dict, build-macos]
+    if: github.ref_type == 'tag' || inputs.create_release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS installer
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-installer
+          path: release-assets
+
+      - name: Prepare checksums and canonical latest alias
+        shell: bash
+        run: |
+          cd release-assets
+          PKG_FILE="$(ls -1 azpinyin-*.pkg | head -n1)"
+          if [[ -z "$PKG_FILE" ]]; then
+            echo "Error: macOS .pkg not found" >&2
+            exit 1
+          fi
+          sha256sum "$PKG_FILE" > SHA256SUMS-macos.txt
+
+          mkdir -p ../latest-assets
+          # Canonical filename keeps `azpinyin-.*-macos-<arch>.pkg` pattern for install-macos-release.sh
+          if [[ "$PKG_FILE" == *-macos-arm64-full.pkg ]]; then
+            CANON="azpinyin-latest-macos-arm64-full.pkg"
+          elif [[ "$PKG_FILE" == *-macos-x86_64-full.pkg ]]; then
+            CANON="azpinyin-latest-macos-x86_64-full.pkg"
+          elif [[ "$PKG_FILE" == *-macos-x86_64.pkg ]]; then
+            CANON="azpinyin-latest-macos-x86_64.pkg"
+          else
+            CANON="azpinyin-latest-macos-arm64.pkg"
+          fi
+          cp -f "$PKG_FILE" "../latest-assets/$CANON"
+          (cd ../latest-assets && sha256sum "$CANON" > SHA256SUMS-macos.txt)
+          cat SHA256SUMS-macos.txt
+
+      - name: Publish versioned macOS release (${{ needs.dict.outputs.tag }})
+        shell: bash
+        run: |
+          TAG="${{ needs.dict.outputs.tag }}"
+          VER="${{ needs.dict.outputs.version }}"
+          cat > release-notes.md <<'EOF'
+          ### macOS 安装指南
+
+          - **方式一：终端一键下载安装（推荐，免 Gatekeeper 隔离拦截）**
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/__REPO__/master/scripts/install-macos-release.sh | bash -s -- --version __TAG__
+            ```
+          - **方式二：手动下载下方 `.pkg` 安装**
+            双击提示「Apple 无法验证」点完成 → 系统设置 → 隐私与安全性 → 仍要打开。
+          EOF
+          sed -i "s|__REPO__|${GITHUB_REPOSITORY}|g; s|__TAG__|${TAG}|g" release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* THIRD_PARTY_NOTICES.md --clobber
+          else
+            gh release create "$TAG" release-assets/* THIRD_PARTY_NOTICES.md \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin macOS v${VER}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              --latest=false
+          fi
+
+      - name: Sync canonical macOS asset to rolling 'latest' release
+        if: github.ref_type == 'tag' || inputs.update_latest
+        shell: bash
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Latest Downloads (Windows / macOS / Linux)" \
+              --notes "各平台最新稳定版固定直链汇总（由 Windows / macOS / Linux 独立发版流水线按平台自动增量更新，互不影响）。" \
+              --latest
+          fi
+          gh release upload latest latest-assets/* THIRD_PARTY_NOTICES.md --clobber
+          gh release edit latest --latest

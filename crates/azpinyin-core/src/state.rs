@@ -128,6 +128,25 @@ impl Default for StateManager {
             "com.apple.terminal",
             "dev.zed.zed",
             "com.microsoft.vscode",
+            // Linux terminals & IDEs (Fcitx5 `ic->program()` / Wayland `app_id`)
+            "kitty",
+            "alacritty",
+            "ghostty",
+            "wezterm-gui",
+            "wezterm",
+            "foot",
+            "konsole",
+            "gnome-terminal-server",
+            "org.gnome.terminal",
+            "kgx",
+            "xfce4-terminal",
+            "tilix",
+            "terminator",
+            "code",
+            "code-oss",
+            "codium",
+            "zed-editor",
+            "neovide",
         ] {
             mgr.app_rules.insert(app.to_string(), en_default);
         }

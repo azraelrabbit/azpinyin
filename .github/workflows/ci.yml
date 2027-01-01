@@ -29,14 +29,23 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
-      - name: Verify macOS Swift IMKit & WKWebView compilation
+      - name: Build daemon and unified cpui settings app
+        run: cargo build -p azpinyin-daemon -p azpinyin-settings
+
+      - name: Verify macOS Swift IMKit compilation
         if: runner.os == 'macOS'
         run: |
           swiftc -O -framework Carbon -framework Cocoa -framework InputMethodKit -framework QuartzCore \
             frontends/macos-imkit/Sources/AzPinyinController.swift \
             frontends/macos-imkit/Sources/CandidatePanel.swift \
             -o /tmp/AzPinyin-ci-check
-          swiftc -O -parse-as-library -framework Cocoa -framework WebKit \
-            frontends/macos-imkit/Sources/SettingsApp.swift \
-            -o /tmp/AzPinyinSettings-ci-check
-          rm -f /tmp/AzPinyin-ci-check /tmp/AzPinyinSettings-ci-check
+          rm -f /tmp/AzPinyin-ci-check
+
+      - name: Verify Linux Fcitx5 C++ frontend compilation
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config libfcitx5core-dev
+          cmake -S frontends/linux-fcitx5 -B /tmp/fcitx5-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/fcitx5-build -j"$(nproc)"
+          rm -rf /tmp/fcitx5-build

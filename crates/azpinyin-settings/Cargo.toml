@@ -9,8 +9,8 @@ azpinyin-config = { path = "../azpinyin-config" }
 azpinyin-core = { path = "../azpinyin-core" }
 azpinyin-lm = { path = "../azpinyin-lm" }
 azpinyin-proto = { path = "../azpinyin-proto" }
+cpui = "0.4.3"
 
 [target.'cfg(windows)'.dependencies]
-webview2-com = "=0.38.2"
 windows.workspace = true
 windows-core.workspace = true

@@ -286,7 +286,14 @@ impl DaemonState {
                 DaemonResponse::Ack
             }
             DaemonRequest::OpenSettings => {
-                let _ = self.ui_tx.send(UiCommand::OpenSettings);
+                #[cfg(windows)]
+                {
+                    let _ = self.ui_tx.send(UiCommand::OpenSettings);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    spawn_linux_settings(&self.config_path);
+                }
                 DaemonResponse::Ack
             }
             DaemonRequest::ShowTrayMenu { x, y } => {
@@ -834,6 +841,66 @@ fn is_installed_on_macos() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_home_dir() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("azpinyin"));
+        }
+    }
+    linux_home_dir().map(|h| h.join(".config").join("azpinyin"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_data_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("azpinyin"));
+        }
+    }
+    linux_home_dir().map(|h| h.join(".local").join("share").join("azpinyin"))
+}
+
+fn is_installed_on_linux() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(exe) = env::current_exe() {
+            let s = exe.to_string_lossy();
+            return !s.contains("/target/debug/") && !s.contains("/target/release/");
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_settings(config_path: &Path) {
+    use std::process::{Command, Stdio};
+    let exe_path = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("azpinyin-settings")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("azpinyin-settings"));
+    let _ = Command::new(exe_path)
+        .arg("--config")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn resolve_data_file(cli_opt: Option<PathBuf>, default_rel: &str) -> PathBuf {
     if let Some(p) = cli_opt {
         return p;
@@ -841,6 +908,33 @@ fn resolve_data_file(cli_opt: Option<PathBuf>, default_rel: &str) -> PathBuf {
     let rel = PathBuf::from(default_rel);
     if rel.exists() {
         return rel;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stripped = default_rel.strip_prefix("data/").unwrap_or(default_rel);
+        if let Ok(override_dir) = env::var("AZPINYIN_DATA_DIR") {
+            let d = PathBuf::from(override_dir);
+            for cand in [d.join(stripped), d.join(default_rel)] {
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
+        if let Some(user_data) = linux_data_dir() {
+            for cand in [user_data.join(stripped), user_data.join(default_rel)] {
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
+        for sys_base in ["/usr/local/share/azpinyin", "/usr/share/azpinyin"] {
+            let d = PathBuf::from(sys_base);
+            for cand in [d.join(stripped), d.join(default_rel)] {
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
     }
     if let Ok(exe) = env::current_exe() {
         let mut dir = exe.parent();
@@ -920,6 +1014,24 @@ fn candidate_gram_dirs(config_path: &Path) -> Vec<PathBuf> {
             dirs.push(r);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(user_data) = linux_data_dir() {
+            for cand in [user_data.join("models"), user_data.join("raw"), user_data.join("data").join("raw")] {
+                if !dirs.contains(&cand) {
+                    dirs.push(cand);
+                }
+            }
+        }
+        for sys_base in ["/usr/local/share/azpinyin", "/usr/share/azpinyin"] {
+            let base = PathBuf::from(sys_base);
+            for cand in [base.join("models"), base.join("raw"), base.join("data").join("raw")] {
+                if !dirs.contains(&cand) {
+                    dirs.push(cand);
+                }
+            }
+        }
+    }
     dirs
 }
 
@@ -992,6 +1104,20 @@ fn resolve_user_file(cli_opt: Option<PathBuf>, filename: &str) -> PathBuf {
             return dir.join(filename);
         }
     }
+    if is_installed_on_linux() {
+        #[cfg(target_os = "linux")]
+        {
+            let target_dir = if filename == "config.toml" {
+                linux_config_dir()
+            } else {
+                linux_data_dir()
+            };
+            if let Some(dir) = target_dir {
+                let _ = std::fs::create_dir_all(&dir);
+                return dir.join(filename);
+            }
+        }
+    }
     resolve_data_file(None, &format!("data/{filename}"))
 }
 
@@ -1037,6 +1163,13 @@ fn acquire_unix_single_instance_guard() -> Option<std::fs::File> {
     }
 
     let lock_path = azpinyin_proto::unix_lock_path();
+    if let Some(parent) = Path::new(&lock_path).parent() {
+        if !parent.as_os_str().is_empty() && parent != Path::new("/tmp") {
+            let _ = std::fs::create_dir_all(parent);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1521,6 +1654,7 @@ mod unix_ipc {
     }
 
     fn install_signal_handlers() {
+        const SIGHUP: i32 = 1;
         const SIGINT: i32 = 2;
         const SIGTERM: i32 = 15;
         const SIGPIPE: i32 = 13;
@@ -1530,6 +1664,7 @@ mod unix_ipc {
         }
         unsafe {
             signal(SIGPIPE, SIG_IGN);
+            signal(SIGHUP, handle_shutdown_signal as *const () as usize);
             signal(SIGINT, handle_shutdown_signal as *const () as usize);
             signal(SIGTERM, handle_shutdown_signal as *const () as usize);
         }
@@ -1578,6 +1713,12 @@ mod unix_ipc {
         install_signal_handlers();
 
         let sock_path = unix_socket_path();
+        if let Some(parent) = std::path::Path::new(&sock_path).parent() {
+            if !parent.as_os_str().is_empty() && parent != std::path::Path::new("/tmp") {
+                let _ = fs::create_dir_all(parent);
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).expect("bind unix domain socket");
         let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));

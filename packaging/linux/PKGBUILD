@@ -1,0 +1,56 @@
+# Maintainer: azpinyin contributors <azraelrabbit@gmail.com>
+pkgname=azpinyin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight offline Chinese Pinyin IME (Rust + Fcitx5 + pure-Rust cpui settings)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/azraelrabbit/azpinyin"
+license=('LicenseRef-MITNC-1.0')
+depends=('fcitx5')
+optdepends=(
+  'curl: download Wanxiang .gram language models from azpinyin-settings'
+)
+makedepends=('cargo' 'cmake' 'gcc' 'git')
+source=("git+${url}.git#branch=master")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  export AZPINYIN_VERSION="${pkgver}"
+  cargo build --frozen --release -p azpinyin-daemon -p azpinyin-settings
+
+  cmake -S frontends/linux-fcitx5 -B build-fcitx5 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build-fcitx5 -j"$(nproc)"
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+  DESTDIR="${pkgdir}" cmake --install build-fcitx5
+
+  install -Dm755 target/release/azpinyin-daemon "${pkgdir}/usr/bin/azpinyin-daemon"
+  install -Dm755 target/release/azpinyin-settings "${pkgdir}/usr/bin/azpinyin-settings"
+  install -Dm644 packaging/linux/azpinyin-settings.desktop \
+    "${pkgdir}/usr/share/applications/azpinyin-settings.desktop"
+
+  install -dm755 "${pkgdir}/usr/lib/systemd/user"
+  sed 's|^ExecStart=.*|ExecStart=/usr/bin/azpinyin-daemon|' \
+    packaging/linux/azpinyin-daemon.service \
+    > "${pkgdir}/usr/lib/systemd/user/azpinyin-daemon.service"
+  chmod 644 "${pkgdir}/usr/lib/systemd/user/azpinyin-daemon.service"
+
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+
+  if [[ -f data/azpinyin.azdict ]]; then
+    install -Dm644 data/azpinyin.azdict "${pkgdir}/usr/share/azpinyin/data/azpinyin.azdict"
+  fi
+}

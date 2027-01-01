@@ -118,7 +118,11 @@ if [[ -n "$TOKEN" ]]; then
 fi
 
 if [[ -n "$VERSION" ]]; then
-  TAG="v${VERSION#v}"
+  if [[ "$VERSION" == "latest" || "$VERSION" == macos-v* || "$VERSION" == v* ]]; then
+    TAG="$VERSION"
+  else
+    TAG="v${VERSION}"
+  fi
   API_PATH="repos/${REPO}/releases/tags/${TAG}"
 else
   TAG=""
@@ -164,7 +168,8 @@ if [[ -z "$PKG_URL" ]]; then
   exit 1
 fi
 
-SUMS_URL="$(printf '%s\n' "$ALL_URLS" | grep -E '/SHA256SUMS\.txt$' | head -n1 || true)"
+SUMS_URL="$(printf '%s\n' "$ALL_URLS" | grep -E '/SHA256SUMS(-macos)?\.txt$' | head -n1 || true)"
+SUMS_NAME="${SUMS_URL##*/}"
 PKG_NAME="${PKG_URL##*/}"
 
 WORK_DIR="$(mktemp -d)"
@@ -197,7 +202,10 @@ if [[ "$USED_GH_CLI" -eq 1 ]]; then
     mv -f "$WORK_DIR/$PKG_NAME" "$PKG_DEST"
   fi
   if [[ -n "$SUMS_URL" ]]; then
-    gh release download "$RESOLVED_TAG" --repo "$REPO" --pattern "SHA256SUMS.txt" --dir "$WORK_DIR" --clobber >/dev/null 2>&1 || true
+    gh release download "$RESOLVED_TAG" --repo "$REPO" --pattern "$SUMS_NAME" --dir "$WORK_DIR" --clobber >/dev/null 2>&1 || true
+    if [[ "$SUMS_NAME" != "SHA256SUMS.txt" && -f "$WORK_DIR/$SUMS_NAME" ]]; then
+      mv -f "$WORK_DIR/$SUMS_NAME" "$WORK_DIR/SHA256SUMS.txt"
+    fi
   fi
 else
   DL_URL="$(apply_mirror "$PKG_URL")"

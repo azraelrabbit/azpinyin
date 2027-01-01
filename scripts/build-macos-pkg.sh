@@ -190,7 +190,7 @@ if [[ -f "$ROOT_DIR/assets/icons/macos_app_icon_512.png" ]] && command -v sips >
   cp -f "$ICNS_OUT" "$SETTINGS_APP/Contents/Resources/AzPinyinSettings.icns"
 fi
 
-echo "=== [3/5] 编译原生 Swift IMKit 与 WKWebView 设置中心 ==="
+echo "=== [3/5] 编译原生 Swift IMKit 并组装纯 Rust 原生设置中心 (cpui) ==="
 swiftc \
   -O \
   -framework Carbon \
@@ -206,14 +206,8 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$SETTINGS_APP/Contents/Info.plist" || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$SETTINGS_APP/Contents/Info.plist" || true
 fi
-cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
-swiftc \
-  -O \
-  -parse-as-library \
-  -framework Cocoa \
-  -framework WebKit \
-  "$ROOT_DIR/frontends/macos-imkit/Sources/SettingsApp.swift" \
-  -o "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
+cp -f "$BIN_DIR/azpinyin-settings" "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
+chmod 755 "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
 
 # 代码签名（默认 ad-hoc，可传 --sign-app 使用 Developer ID Application 证书签名；由内向外逐层签名）
 if [[ "$SIGN_APP" == "-" ]]; then

@@ -1,0 +1,166 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "win-v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-increment SemVer (patch | minor | major | custom)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit version when bump=custom (e.g. 0.2.0)"
+        required: false
+        type: string
+      include_gram:
+        description: "Bundle 366 MB Wanxiang .gram inside installer"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Publish GitHub Release (win-v<version>)"
+        required: false
+        default: true
+        type: boolean
+      update_latest:
+        description: "Also sync canonical download asset to rolling 'latest' release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dict:
+    uses: ./.github/workflows/_build-dict.yml
+    with:
+      tag_prefix: "win-v"
+      bump: ${{ inputs.bump || 'patch' }}
+      custom_version: ${{ inputs.custom_version || '' }}
+      include_gram: ${{ inputs.include_gram || false }}
+
+  build-windows:
+    name: Build Windows x64 Installer (.exe)
+    needs: dict
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and -not (Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build Windows NSIS installer
+        shell: pwsh
+        run: |
+          $params = @{
+            Release = $true
+            Version = "${{ needs.dict.outputs.version }}"
+          }
+          if ("${{ needs.dict.outputs.include_gram }}" -eq "true") {
+            $params.IncludeGram = $true
+          }
+          & .\scripts\build-windows-installer.ps1 @params
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/azpinyin-Setup-*.exe
+
+  publish-windows:
+    name: Publish Windows Release
+    needs: [dict, build-windows]
+    if: github.ref_type == 'tag' || inputs.create_release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release-assets
+
+      - name: Prepare checksums and canonical latest alias
+        shell: bash
+        run: |
+          cd release-assets
+          EXE_FILE="$(ls -1 azpinyin-Setup-*.exe | head -n1)"
+          if [[ -z "$EXE_FILE" ]]; then
+            echo "Error: Windows installer .exe not found" >&2
+            exit 1
+          fi
+          sha256sum "$EXE_FILE" > SHA256SUMS-windows.txt
+
+          mkdir -p ../latest-assets
+          if [[ "$EXE_FILE" == *-full.exe ]]; then
+            CANON="azpinyin-latest-windows-x64-setup-full.exe"
+          else
+            CANON="azpinyin-latest-windows-x64-setup.exe"
+          fi
+          cp -f "$EXE_FILE" "../latest-assets/$CANON"
+          (cd ../latest-assets && sha256sum "$CANON" > SHA256SUMS-windows.txt)
+          cat SHA256SUMS-windows.txt
+
+      - name: Publish versioned Windows release (${{ needs.dict.outputs.tag }})
+        shell: bash
+        run: |
+          TAG="${{ needs.dict.outputs.tag }}"
+          VER="${{ needs.dict.outputs.version }}"
+          NOTES="### Windows 安装指南\n\n直接下载下方 \`azpinyin-Setup-${VER}-x64.exe\` 双击按向导安装即可（内置 100% 纯 Rust \`cpui\` 设置中心，零 WebView2 依赖）。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* THIRD_PARTY_NOTICES.md --clobber
+          else
+            gh release create "$TAG" release-assets/* THIRD_PARTY_NOTICES.md \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Windows v${VER}" \
+              --notes "$(printf '%b' "$NOTES")" \
+              --generate-notes \
+              --latest=false
+          fi
+
+      - name: Sync canonical Windows asset to rolling 'latest' release
+        if: github.ref_type == 'tag' || inputs.update_latest
+        shell: bash
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Latest Downloads (Windows / macOS / Linux)" \
+              --notes "各平台最新稳定版固定直链汇总（由 Windows / macOS / Linux 独立发版流水线按平台自动增量更新，互不影响）。" \
+              --latest
+          fi
+          gh release upload latest latest-assets/* THIRD_PARTY_NOTICES.md --clobber
+          gh release edit latest --latest

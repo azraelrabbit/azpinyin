@@ -1,4 +1,4 @@
-name: Release Installers
+name: Release All Platforms
 
 on:
   push:
@@ -17,23 +17,16 @@ on:
           - major
           - custom
       custom_version:
-        description: "Explicit version when bump=custom (e.g. 0.2.0-beta.1)"
+        description: "Explicit version when bump=custom (e.g. 0.2.0)"
         required: false
         type: string
-      dict_profile:
-        description: "Dictionary source profile for azpinyin.azdict"
-        required: true
-        default: "wanxiang-native"
-        type: choice
-        options:
-          - wanxiang-native
       include_gram:
         description: "Bundle 366 MB Wanxiang .gram inside installers (full offline package)"
         required: false
         default: false
         type: boolean
       create_release:
-        description: "Create Git tag v<version> & publish GitHub Release automatically"
+        description: "Create unified v<version> GitHub Release & sync 'latest'"
         required: false
         default: true
         type: boolean
@@ -45,136 +38,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-dict:
-    name: Build azpinyin.azdict
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
-      include_gram: ${{ steps.meta.outputs.include_gram }}
-      should_publish: ${{ steps.meta.outputs.should_publish }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Resolve auto-incrementing version & options
-        id: meta
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-            SHOULD_PUB="true"
-          else
-            BUMP="${{ inputs.bump || 'patch' }}"
-            CUSTOM="${{ inputs.custom_version }}"
-            SHOULD_PUB="${{ inputs.create_release }}"
-            if [[ "$BUMP" == "custom" && -n "$CUSTOM" ]]; then
-              VER="${CUSTOM#v}"
-            else
-              LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
-              if [[ -n "$LATEST_TAG" ]]; then
-                BASE="${LATEST_TAG#v}"
-                BASE="${BASE%%-*}"
-                IFS='.' read -r MAJ MIN PAT <<< "$BASE"
-                MAJ="${MAJ:-0}"; MIN="${MIN:-1}"; PAT="${PAT:-0}"
-                case "$BUMP" in
-                  major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
-                  minor) MIN=$((MIN + 1)); PAT=0 ;;
-                  *)     PAT=$((PAT + 1)) ;;
-                esac
-                VER="${MAJ}.${MIN}.${PAT}"
-              else
-                # First release with no existing v* tag: use Cargo.toml version (or bump minor/major)
-                BASE="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-                BASE="${BASE:-0.1.0}"
-                IFS='.' read -r MAJ MIN PAT <<< "${BASE%%-*}"
-                MAJ="${MAJ:-0}"; MIN="${MIN:-1}"; PAT="${PAT:-0}"
-                case "$BUMP" in
-                  major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
-                  minor) MIN=$((MIN + 1)); PAT=0 ;;
-                  *)     ;;
-                esac
-                VER="${MAJ}.${MIN}.${PAT}"
-              fi
-            fi
-          fi
-          echo "Resolved release version: v${VER} (publish=${SHOULD_PUB})"
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "should_publish=${SHOULD_PUB}" >> "$GITHUB_OUTPUT"
-          if [[ "${{ inputs.include_gram }}" == "true" ]]; then
-            echo "include_gram=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "include_gram=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build azpinyin-dict-builder
-        run: cargo build --release -p azpinyin-dict-builder
-
-      - name: Fetch upstream dictionaries & compile azpinyin.azdict
-        shell: bash
-        run: |
-          mkdir -p data/raw/wanxiang
-          git clone --depth 1 https://github.com/amzxyz/rime-wanxiang-data.git data/raw/wanxiang/repo
-          # Locate Wanxiang dicts directory (handles repo root `dicts/` or nested `dicts/dicts/`)
-          WX_DIR="$(find data/raw/wanxiang/repo -name 'jichu.dict.yaml' -printf '%h\n' | head -n1)"
-          if [[ -z "$WX_DIR" ]]; then
-            echo "Error: could not locate Wanxiang jichu.dict.yaml" >&2
-            exit 1
-          fi
-
-          echo "Building 100% CC BY 4.0 Wanxiang native dictionary (official wanxiang.dict.yaml tables + dev EN)..."
-          ./target/release/azpinyin-dict-builder --seed-en \
-            --rime "$WX_DIR/zi.dict.yaml@1.0" \
-            --rime "$WX_DIR/jichu.dict.yaml@1.0" \
-            --rime "$WX_DIR/duoyin.dict.yaml@1.0" \
-            --rime "$WX_DIR/cuoyin.dict.yaml@0.5" \
-            --rime "$WX_DIR/diming.dict.yaml@1.0" \
-            --rime "$WX_DIR/mingren.dict.yaml@0.8" \
-            --rime "$WX_DIR/yiren.dict.yaml@0.6" \
-            --en "$WX_DIR/en.dict.yaml" \
-            --out data/azpinyin.azdict
-
-          if [[ "${{ steps.meta.outputs.include_gram }}" == "true" ]]; then
-            echo "Downloading Wanxiang LTS .gram (CC BY 4.0)..."
-            curl -fL --retry 3 \
-              -o data/raw/wanxiang-lts-zh-hans.gram \
-              https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram
-          fi
-
-      - name: Upload compiled dictionary bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: azdict-bundle
-          path: |
-            data/azpinyin.azdict
-            data/raw/*.gram
-          retention-days: 1
+  dict:
+    uses: ./.github/workflows/_build-dict.yml
+    with:
+      tag_prefix: "v"
+      bump: ${{ inputs.bump || 'patch' }}
+      custom_version: ${{ inputs.custom_version || '' }}
+      include_gram: ${{ inputs.include_gram || false }}
 
   build-windows:
-    name: Build Windows x64 Installer (.exe)
-    needs: build-dict
+    name: Build Windows x64 (.exe)
+    needs: dict
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Download compiled dictionary bundle
-        uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
           name: azdict-bundle
           path: data
-
       - name: Ensure NSIS is installed
         shell: pwsh
         run: |
@@ -182,45 +65,35 @@ jobs:
             choco install nsis --no-progress -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-
       - name: Build Windows NSIS installer
         shell: pwsh
         run: |
           $params = @{
             Release = $true
-            Version = "${{ needs.build-dict.outputs.version }}"
+            Version = "${{ needs.dict.outputs.version }}"
           }
-          if ("${{ needs.build-dict.outputs.include_gram }}" -eq "true") {
+          if ("${{ needs.dict.outputs.include_gram }}" -eq "true") {
             $params.IncludeGram = $true
           }
           & .\scripts\build-windows-installer.ps1 @params
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
           path: dist/azpinyin-Setup-*.exe
 
   build-macos:
-    name: Build macOS Installer (.pkg)
-    needs: build-dict
+    name: Build macOS (.pkg)
+    needs: dict
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Download compiled dictionary bundle
-        uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
         with:
           name: azdict-bundle
           path: data
-
       - name: Import Apple Developer signing certificates (if secrets configured)
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
@@ -240,7 +113,6 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           rm -f "$RUNNER_TEMP/cert.p12"
-
       - name: Build macOS .pkg installer
         env:
           MACOS_SIGN_APP_ID: ${{ secrets.MACOS_SIGN_APP_ID }}
@@ -248,8 +120,8 @@ jobs:
         shell: bash
         run: |
           chmod +x scripts/build-macos-pkg.sh scripts/uninstall-macos.sh
-          PKG_ARGS=(--release --version "${{ needs.build-dict.outputs.version }}")
-          if [[ "${{ needs.build-dict.outputs.include_gram }}" == "true" ]]; then
+          PKG_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
             PKG_ARGS+=(--include-gram)
           fi
           if [[ -n "$MACOS_SIGN_APP_ID" ]]; then
@@ -259,64 +131,162 @@ jobs:
             PKG_ARGS+=(--sign-pkg "$MACOS_SIGN_PKG_ID")
           fi
           ./scripts/build-macos-pkg.sh "${PKG_ARGS[@]}"
-
-      - name: Upload macOS installer artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: macos-installer
           path: dist/azpinyin-*.pkg
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [build-dict, build-windows, build-macos]
-    if: needs.build-dict.outputs.should_publish == 'true'
+  build-linux-deb:
+    name: Build Linux .deb
+    needs: dict
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download Windows installer
-        uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Fcitx5 & CMake build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config libfcitx5core-dev dpkg-dev
+      - uses: actions/download-artifact@v4
         with:
-          name: windows-installer
-          path: release-assets
-
-      - name: Download macOS installer
-        uses: actions/download-artifact@v4
-        with:
-          name: macos-installer
-          path: release-assets
-
-      - name: Generate SHA256SUMS.txt
+          name: azdict-bundle
+          path: data
+      - name: Build .deb package
         shell: bash
         run: |
+          chmod +x scripts/build-linux-deb.sh
+          DEB_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
+            DEB_ARGS+=(--include-gram)
+          fi
+          ./scripts/build-linux-deb.sh "${DEB_ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/azpinyin_*.deb
+
+  build-linux-rpm:
+    name: Build Linux .rpm
+    needs: dict
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora build deps & Rustup
+        shell: bash
+        run: |
+          dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config fcitx5-devel rpm-build curl git findutils tar
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+      - name: Build .rpm package
+        shell: bash
+        run: |
+          chmod +x scripts/build-linux-rpm.sh
+          RPM_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
+            RPM_ARGS+=(--include-gram)
+          fi
+          ./scripts/build-linux-rpm.sh "${RPM_ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: dist/azpinyin-*.rpm
+
+  publish-release:
+    name: Publish Unified Release & Sync Latest
+    needs: [dict, build-windows, build-macos, build-linux-deb, build-linux-rpm]
+    if: github.ref_type == 'tag' || inputs.create_release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-installer"
+          path: release-assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "linux-*"
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare PKGBUILD, checksums, and canonical latest aliases
+        shell: bash
+        run: |
+          VER="${{ needs.dict.outputs.version }}"
+          TAG="${{ needs.dict.outputs.tag }}"
+          sed -E "s/^pkgver=.*/pkgver=${VER//-/_}/; s/#branch=master/#tag=${TAG}/" \
+            packaging/linux/PKGBUILD > release-assets/PKGBUILD
+
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release & Tag
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.build-dict.outputs.version }}
-          name: azpinyin v${{ needs.build-dict.outputs.version }}
-          generate_release_notes: true
-          body: |
-            ### macOS 安装指南
+          mkdir -p ../latest-assets
+          EXE_FILE="$(ls -1 azpinyin-Setup-*.exe | head -n1)"
+          PKG_FILE="$(ls -1 azpinyin-*.pkg | head -n1)"
+          DEB_FILE="$(ls -1 azpinyin_*.deb | head -n1)"
+          RPM_FILE="$(ls -1 azpinyin-*.rpm | head -n1)"
 
-            由于当前开源版未附带付费 Apple Developer ID 公证，推荐使用**方式一**一键安装（终端下载不带浏览器隔离属性，免 Gatekeeper 拦截、无需手动敲 `xattr`）：
+          cp -f "$EXE_FILE" "../latest-assets/azpinyin-latest-windows-x64-setup.exe"
+          cp -f "$PKG_FILE" "../latest-assets/azpinyin-latest-macos-arm64.pkg"
+          cp -f "$DEB_FILE" "../latest-assets/azpinyin-latest-linux-amd64.deb"
+          cp -f "$RPM_FILE" "../latest-assets/azpinyin-latest-linux-x86_64.rpm"
+          cp -f PKGBUILD "../latest-assets/PKGBUILD"
+          (
+            cd ../latest-assets
+            sha256sum azpinyin-latest-windows-x64-setup.exe > SHA256SUMS-windows.txt
+            sha256sum azpinyin-latest-macos-arm64.pkg > SHA256SUMS-macos.txt
+            sha256sum azpinyin-latest-linux-amd64.deb azpinyin-latest-linux-x86_64.rpm PKGBUILD > SHA256SUMS-linux.txt
+            sha256sum azpinyin-latest-* PKGBUILD > SHA256SUMS.txt
+          )
 
-            - **方式一：终端一键下载安装（推荐）**
-              ```bash
-              curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/install-macos-release.sh | bash -s -- --version v${{ needs.build-dict.outputs.version }}
-              ```
-              *(喜欢图形向导可在末尾加 `--gui`；国内网络可加 `--mirror https://ghfast.top/`)*
+      - name: Publish unified v<version> release & update rolling 'latest'
+        shell: bash
+        run: |
+          TAG="${{ needs.dict.outputs.tag }}"
+          VER="${{ needs.dict.outputs.version }}"
+          cat > release-notes.md <<'EOF'
+          ### 快速下载与安装
 
-            - **方式二：手动下载下方 `.pkg` 图形安装**
-              1. 双击 `.pkg`，若系统提示「Apple 无法验证」，点击 **完成**；
-              2. 打开 **系统设置 → 隐私与安全性**，滑到最底部点击 **仍要打开**，输入密码即可继续安装。
+          - **Windows x64**：下载下方 `azpinyin-Setup-__VER__-x64.exe` 双击安装。
+          - **macOS (Apple Silicon)**：终端一键安装（免 Gatekeeper 隔离拦截）：
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/__REPO__/master/scripts/install-macos-release.sh | bash -s -- --version __TAG__
+            ```
+          - **Linux Ubuntu / Debian**：`sudo apt install ./azpinyin___VER___amd64.deb`
+          - **Linux Fedora / RHEL**：`sudo dnf install ./azpinyin-__VER__-1.x86_64.rpm`
+          - **Linux Arch / Manjaro**：下载 `PKGBUILD` 后运行 `makepkg -si`
+          EOF
+          sed -i "s|__REPO__|${GITHUB_REPOSITORY}|g; s|__TAG__|${TAG}|g; s|__VER__|${VER}|g" release-notes.md
 
-            ### Windows 安装指南
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* THIRD_PARTY_NOTICES.md --clobber
+          else
+            gh release create "$TAG" release-assets/* THIRD_PARTY_NOTICES.md \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              --latest=false
+          fi
 
-            直接下载下方 `azpinyin-Setup-${{ needs.build-dict.outputs.version }}-x64.exe` 双击按向导安装即可。
-          files: |
-            release-assets/*
-            THIRD_PARTY_NOTICES.md
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Latest Downloads (Windows / macOS / Linux)" \
+              --notes "各平台最新稳定版固定直链汇总（由 Windows / macOS / Linux 独立发版流水线按平台自动增量更新，互不影响）。" \
+              --latest
+          fi
+          gh release upload latest latest-assets/* THIRD_PARTY_NOTICES.md --clobber
+          gh release edit latest --latest

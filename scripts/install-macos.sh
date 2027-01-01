@@ -163,24 +163,18 @@ swiftc \
   "$ROOT_DIR/frontends/macos-imkit/Sources/CandidatePanel.swift" \
   -o "$APP_DIR/Contents/MacOS/AzPinyin"
 
-echo "=== [5/7] 编译原生 WKWebView 设置中心 (AzPinyinSettings.app) ==="
+echo "=== [5/7] 组装纯 Rust 原生设置中心 (AzPinyinSettings.app · cpui) ==="
 mkdir -p "$SETTINGS_APP/Contents/MacOS" "$SETTINGS_APP/Contents/Resources"
 cp -f "$ROOT_DIR/frontends/macos-imkit/SettingsInfo.plist" "$SETTINGS_APP/Contents/Info.plist"
 if [[ -x /usr/libexec/PlistBuddy ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$SETTINGS_APP/Contents/Info.plist" || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$SETTINGS_APP/Contents/Info.plist" || true
 fi
-cp -f "$ROOT_DIR/crates/azpinyin-settings/src/ui.html" "$SETTINGS_APP/Contents/Resources/ui.html"
 if [[ -f "$ICNS_OUT" ]]; then
   cp -f "$ICNS_OUT" "$SETTINGS_APP/Contents/Resources/AzPinyinSettings.icns"
 fi
-swiftc \
-  -O \
-  -parse-as-library \
-  -framework Cocoa \
-  -framework WebKit \
-  "$ROOT_DIR/frontends/macos-imkit/Sources/SettingsApp.swift" \
-  -o "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
+cp -f "$BIN_DIR/azpinyin-settings" "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
+chmod 755 "$SETTINGS_APP/Contents/MacOS/AzPinyinSettings"
 
 echo "=== [6/7] 执行 Apple Silicon / macOS 本机 ad-hoc 代码签名 ==="
 codesign --force --sign - "$SUPPORT_DIR/bin/azpinyin-daemon"

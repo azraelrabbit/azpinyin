@@ -48,13 +48,41 @@ pub mod vkey {
 }
 
 /// Per-user Unix Domain Socket path on macOS / Linux (zero TCP ports).
+///
+/// - On Linux, prefers `$XDG_RUNTIME_DIR/azpinyin/ipc.sock` (mode `0700` per-UID tmpfs, auto-cleaned
+///   on logout and safe against `/tmp` pre-creation) as long as it fits well within Linux `SUN_LEN`.
+/// - On macOS (or Linux without `XDG_RUNTIME_DIR`), falls back to `/tmp/azpinyin-<user>.sock`.
 pub fn unix_socket_path() -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux_runtime_dir() {
+        let p = format!("{dir}/ipc.sock");
+        if p.len() < 96 {
+            return p;
+        }
+    }
     format!("/tmp/azpinyin-{}.sock", safe_unix_user())
 }
 
 /// Per-user lock file path on macOS / Linux to guarantee a single active daemon instance.
 pub fn unix_lock_path() -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = linux_runtime_dir() {
+        let p = format!("{dir}/ipc.lock");
+        if p.len() < 96 {
+            return p;
+        }
+    }
     format!("/tmp/azpinyin-{}.lock", safe_unix_user())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_runtime_dir() -> Option<String> {
+    let base = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return None;
+    }
+    Some(format!("{trimmed}/azpinyin"))
 }
 
 #[cfg(unix)]

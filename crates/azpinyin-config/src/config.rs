@@ -91,6 +91,25 @@ impl Default for AppConfig {
             "dev.warp.warp-stable",
             "dev.zed.zed",
             "com.microsoft.vscode",
+            // Linux terminals & IDEs
+            "kitty",
+            "alacritty",
+            "ghostty",
+            "wezterm-gui",
+            "wezterm",
+            "foot",
+            "konsole",
+            "gnome-terminal-server",
+            "org.gnome.terminal",
+            "kgx",
+            "xfce4-terminal",
+            "tilix",
+            "terminator",
+            "code",
+            "code-oss",
+            "codium",
+            "zed-editor",
+            "neovide",
         ] {
             app_rules.insert(app.to_string(), "en".to_string());
         }
@@ -121,9 +140,9 @@ impl Default for AppConfig {
             fuzzy: FuzzyConfig::none(),
             key_toggle_punctuation: "Ctrl+.".to_string(),
             key_toggle_traditional: "Ctrl+Shift+F".to_string(),
-            toggle_lang_ctrl_space: true,
+            toggle_lang_ctrl_space: !cfg!(target_os = "linux"),
             toggle_lang_ctrl_shift: cfg!(target_os = "macos"),
-            toggle_lang_shift: false,
+            toggle_lang_shift: cfg!(target_os = "linux"),
             toggle_lang_ctrl: false,
             toggle_fullwidth_shift_space: false,
             page_comma_period: true,
@@ -136,6 +155,8 @@ impl Default for AppConfig {
             show_preedit_in_popup: false,
             font_family: if cfg!(target_os = "macos") {
                 "PingFang SC".to_string()
+            } else if cfg!(target_os = "linux") {
+                "Noto Sans CJK SC".to_string()
             } else {
                 "Microsoft YaHei UI".to_string()
             },

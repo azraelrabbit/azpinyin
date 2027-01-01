@@ -1,6 +1,22 @@
 # azpinyin
 
-一款用 Rust 从零构建的轻量、离线、跨平台中文拼音输入法（Windows 与 macOS 均已可主力使用，下一步推进 Linux 版测试与适配），专注**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级状态记忆、自定义快捷键与极低资源占用**。
+一款用 Rust 从零构建的轻量、离线、跨平台中文拼音输入法（已支持 Windows TSF、macOS IMKit 与 Linux Fcitx5，三端共享纯 Rust 原生设置中心），专注**全拼 + 部分简拼、模糊音、中英混输、微软拼音风格 V 模式、窗口级状态记忆、自定义快捷键与极低资源占用**。
+
+---
+
+## 快速下载（Latest Release 固定直链）
+
+各平台拥有**独立的 GitHub Actions 发版流水线**（`Release Windows` / `Release macOS` / `Release Linux`），任一平台单独发版时会自动同步更新下方 `latest` 固定直链且互不影响；如需历史版本或校验码可前往 [GitHub Releases](https://github.com/azraelrabbit/azpinyin/releases)。
+
+| 平台 | 发行版 / 架构 | 安装包直链（始终指向最新稳定版） | 安装方式 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | Windows 10 / 11 (x64) | [azpinyin-latest-windows-x64-setup.exe](https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-windows-x64-setup.exe) | 双击图形向导安装 |
+| **macOS** | Apple Silicon (arm64) | [azpinyin-latest-macos-arm64.pkg](https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-macos-arm64.pkg) | 推荐终端一键安装（免 Gatekeeper 拦截，见下文） |
+| **Linux (Debian / Ubuntu)** | x86_64 (`.deb`) | [azpinyin-latest-linux-amd64.deb](https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-linux-amd64.deb) | `sudo apt install ./azpinyin-latest-linux-amd64.deb` |
+| **Linux (Fedora / RHEL)** | x86_64 (`.rpm`) | [azpinyin-latest-linux-x86_64.rpm](https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-linux-x86_64.rpm) | `sudo dnf install ./azpinyin-latest-linux-x86_64.rpm` |
+| **Linux (Arch / Manjaro)** | x86_64 / aarch64 (`PKGBUILD`) | [PKGBUILD](https://github.com/azraelrabbit/azpinyin/releases/download/latest/PKGBUILD) | 下载后运行 `makepkg -si` 本机编译安装 |
+
+> 提示：精简安装包内置 **195 万万象词库**；安装后打开 **azpinyin 设置中心 → 词库与自学习** 可一键下载并热切换 **万象 LTS `.gram` 语法模型**（支持国内镜像加速）。
 
 ---
 
@@ -30,12 +46,13 @@
   - `v` 开头支持中文数字/大写金融金额（`v2223442`）、安全算式（`v(12+34)*5`）、日期时间（`vrq`/`vsj`/`vxq`/`v2026n12y26r`）、符号/希腊字母/箭头/单位与自定义 V 短语；数字/算式/日期态自动切换为 **`a / b / c ...` 字母直选**（同微软拼音，与日期 `n/y/r` 零冲突）。
   - 支持免 `v` 快捷输入 `rq` / `sj` / `xq` 附带当天日期、当前时间与星期。
 - **零 TCP 端口原生跨平台架构**
-  - 100% OS 原生 IPC（Windows Named Pipe `\\.\pipe\azpinyin-ipc` / macOS & Linux Unix Domain Socket `/tmp/azpinyin-<user>.sock`，权限 `0600`），**无 HTTP 服务器、无监听端口**。
+  - 100% OS 原生 IPC（Windows Named Pipe `\\.\pipe\azpinyin-ipc` / macOS `/tmp/azpinyin-<user>.sock` / Linux `$XDG_RUNTIME_DIR/azpinyin/ipc.sock`，权限 `0600`/`0700`），**无 HTTP 服务器、无监听端口**。
   - **原生悬浮候选框与系统栏贴合**：
     - **Windows 11**：Direct2D / DirectWrite 候选窗（跨屏多 DPI 精确适配、Win11 DWM 圆角）+ TSF 原生任务栏双格 **`[中] [拼]`**（`GUID_LBI_INPUTMODE` 自动跟随浅/深色任务栏显示 `中`/`繁`/`英`，左键切中/英、右键干净选项菜单、无桌面浮条与推广项）。
     - **macOS**：AppKit + `NSVisualEffectView` 磨砂玻璃 `NSPanel` 候选窗（全屏/Spotlight 置顶、进程内免辅助功能权限鼠标点选）+ 原生系统菜单栏 Retina 模板图标 `拼`（自动适配浅/深色菜单栏，零冗余刘海占位图标）+ SF Symbols 快捷菜单与 HIG 圆角 `.icns` 应用图标。
-    - 双端共用 4 套预设主题（`Fluent Dark` / `Fluent Light` / `Tokyo Night` / `Catppuccin Latte`）、自定义配色与横/竖排布局。
-  - **原生零端口设置中心**：Windows 使用系统内置 **WebView2**，macOS 使用独立原生 **WKWebView**（`AzPinyinSettings.app`，经 `--bridge` stdio 通信），**100% 复用同一份 `ui.html`**，关窗即退出零常驻内存；内置**万象 `.gram` 语言模型在线下载（支持镜像加速、进度条与自定义直链）与热切换**。
+    - **Linux (Wayland / X11)**：极薄 **Fcitx5** 原生插件（`frontends/linux-fcitx5`），候选框交由 Fcitx5 `classicui` / KDE `kimpanel` 原生渲染以 100% 免疫 Wayland 光标定位与分数缩放问题；支持 `CapabilityFlag::Preedit` 自动回退、`CapabilityFlag::Password` 密码框停学、UTF-8 安全的 `SurroundingText` 上文提取、850 ms 原生 `AuxUp` Mode Toast、Fcitx5 `StatusArea` 快捷菜单与配色同步。
+    - 三端共用 4 套预设主题（`Fluent Dark` / `Fluent Light` / `Tokyo Night` / `Catppuccin Latte`）、自定义配色与横/竖排布局。
+  - **三端统一纯 Rust 原生设置中心（零浏览器 / 零 WebView）**：基于纯 CPU 脏区渲染的 `cpui` 实现（Windows / macOS / Linux 100% 共享同一套 Rust 代码，彻底去除 WebView2 / WKWebView / WebKitGTK 依赖与 GPU 驱动兼容风险），关窗即退出零常驻内存；内置 7 大分页、实时候选框主题预览、原生文件选择框（导入/导出 TSV）以及**万象 `.gram` 语言模型在线下载（支持镜像加速、实时进度条与自定义直链）与热切换**。
 - **严格控制磁盘空间**
   - 单一根目录 Cargo Workspace，统一 `windows` 依赖特性集，`[profile.dev]` 采用 `opt-level = 2`、`incremental = false`、`debug = "line-tables-only"`，避免重复编译产物膨胀。
 
@@ -68,13 +85,14 @@
 | `crates/azpinyin-config` | 零依赖 `config.toml` 配置读写、4 套内置主题与引擎热重载 |
 | `crates/azpinyin-proto` | 零依赖单行 IPC 协议（Windows Named Pipe / Unix Domain Socket，含 `FOCUS`/`BLUR`/`CTX`/`TESTKEY`/`KEY`/`GETPOPUP`/`GETTHEME`/`SETTHEME`/`TOGGLE_LANG`/`TOGGLE_PUNCT`/`RELOAD`） |
 | `crates/azpinyin-ui-win` | Windows 原生 Direct2D / DirectWrite 非抢焦点悬浮候选框（跨屏多 DPI 自适应、防屏幕裁切、鼠标点选与翻页） |
-| `crates/azpinyin-settings` | 零端口设置中心（Windows WebView2 宿主 + 跨平台 `--bridge` stdio 桥接模式 + 6 大分页 `ui.html`，含实时候选框预览、万象 `.gram` 在线下载/校验/热切换、自学习/屏蔽词表格管理与方言模糊音预设） |
-| `crates/azpinyin-daemon` | 单实例后台引擎（Windows `CreateMutexW` + Direct2D UI + 托盘 + `WH_KEYBOARD_LL` + UWP/LPAC Named Pipe；Unix/macOS `flock` 单实例锁 + `0600` Socket + `catch_unwind` + `SIGTERM`/`SIGINT` 优雅落盘） |
+| `crates/azpinyin-settings` | 三端统一纯 Rust 原生设置中心（基于 `cpui` 纯 CPU 渲染，零浏览器/零 WebView/零 GPU 依赖，含 7 大分页、实时候选框预览、万象 `.gram` 在线下载/校验/热切换、自学习/屏蔽词表格管理、原生 TSV 导入导出与方言模糊音预设） |
+| `crates/azpinyin-daemon` | 单实例后台引擎（Windows `CreateMutexW` + Direct2D UI + 托盘 + `WH_KEYBOARD_LL` + UWP/LPAC Named Pipe；macOS/Linux `flock` 单实例锁 + XDG/Unix Socket + `catch_unwind` + `SIGHUP`/`SIGTERM`/`SIGINT` 优雅落盘） |
 | `crates/azpinyin-dict-builder` | 词库编译工具，支持合并 `--seed`、`--rime`（万象/雾凇）、`--scel`（搜狗细胞词库）、`--en`、`--bigram` 输出 `azdict v3` |
 | `crates/azpinyin-cli` | 命令行交互式打字测试台与 40 句实战准确率/延迟评测工具 |
 | `frontends/windows-tsf` | 极薄 Rust Windows TSF COM DLL（`azpinyin_tsf.dll`，~270 KB，支持 `TF_ES_ASYNCDONTCARE` 兼容 Windows 终端/UWP/WinUI3、读取光标前上下文、监听 `OPENCLOSE`/`INPUTMODE_CONVERSION` Compartment） |
-| `frontends/macos-imkit` | macOS 原生 Swift `IMKInputController` + 非激活 `NSPanel` 候选窗（全主题/横竖排/鼠标点选/翻页/Mode Toast/光标前上下文/菜单栏菜单）+ 独立 `WKWebView` 设置中心 `AzPinyinSettings.app` |
-| `scripts/` | Windows / macOS 一键安装、卸载与开发期 TSF 注册脚本 |
+| `frontends/macos-imkit` | macOS 原生 Swift `IMKInputController` + 非激活 `NSPanel` 候选窗（全主题/横竖排/鼠标点选/翻页/Mode Toast/光标前上下文/菜单栏菜单） |
+| `frontends/linux-fcitx5` | Linux 极薄 C++ Fcitx5 插件（Wayland/X11 原生光标锚定、非阻塞 daemon 自愈、防 `Reset` 误上屏、过滤 `NumLock`/Dead keys、密码框停学、UTF-8 上文与 `StatusArea` 状态栏菜单） |
+| `scripts/` | Windows / macOS / Linux 一键构建、安装、卸载与打包脚本 |
 
 ---
 
@@ -118,7 +136,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Bu
 powershell -ExecutionPolicy Bypass -File scripts\build-windows-installer.ps1 -Release -IncludeGram
 ```
 
-> **GitHub Actions 自动发版递增**：在仓库 Actions 页面运行 **Release Installers**（默认 `bump=patch`），会自动读取最新 `v*` Tag 递增版本号（`v0.1.0 → v0.1.1 → v0.1.2`），并行编译 Windows `.exe` 与 macOS `.pkg`，并自动打 Tag 发布到 GitHub Releases。
+> **GitHub Actions 分平台独立发版**：在仓库 Actions 页面可按需单独触发 **Release Windows**（`win-v*`）、**Release macOS**（`macos-v*`）或 **Release Linux**（`linux-v*`），单平台迭代无需重编全平台，发版后会自动同步更新 `latest` 汇总直链；大版本里程碑也可触发 **Release All Platforms**（或推送 `v*` Tag）一次编齐三端全部安装包。
 
 双击生成的 `azpinyin-Setup-0.1.0-x64.exe` 按中文向导完成安装，安装后按 **`Win + Space`** 切换到 **azpinyin 中文拼音**；卸载可直接从 **Windows 设置 → 应用 → 已安装的应用** 或开始菜单「卸载 azpinyin」完成（默认询问是否保留个人配置与自学习词库）。
 
@@ -213,13 +231,74 @@ curl -fsSL https://raw.githubusercontent.com/azraelrabbit/azpinyin/master/script
 
 ---
 
+## Linux (Fcitx5 · Wayland / X11) 安装与卸载
+
+### 1. 直接安装预编译发行版包（推荐）
+
+- **Ubuntu / Debian (`.deb`)**：
+  ```bash
+  curl -fLO https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-linux-amd64.deb
+  sudo apt install ./azpinyin-latest-linux-amd64.deb
+  systemctl --user enable --now azpinyin-daemon.service
+  fcitx5-remote -r
+  ```
+- **Fedora / RHEL (`.rpm`)**：
+  ```bash
+  curl -fLO https://github.com/azraelrabbit/azpinyin/releases/download/latest/azpinyin-latest-linux-x86_64.rpm
+  sudo dnf install ./azpinyin-latest-linux-x86_64.rpm
+  systemctl --user enable --now azpinyin-daemon.service
+  fcitx5-remote -r
+  ```
+- **Arch Linux / Manjaro (`PKGBUILD`)**：
+  ```bash
+  curl -fLO https://github.com/azraelrabbit/azpinyin/releases/download/latest/PKGBUILD
+  makepkg -si
+  systemctl --user enable --now azpinyin-daemon.service
+  fcitx5-remote -r
+  ```
+
+### 2. 本地制作 `.deb` / `.rpm` 或源码一键安装
+
+构建依赖（纯 Rust 设置中心零 GTK/Qt/WebKit 依赖，仅 Fcitx5 前端插件需要 CMake 与 `Fcitx5Core` 头文件）：
+
+```bash
+# Debian / Ubuntu:
+sudo apt install build-essential cmake pkg-config libfcitx5core-dev dpkg-dev fcitx5
+# Arch Linux:
+sudo pacman -S base-devel cmake fcitx5
+# Fedora:
+sudo dnf install gcc-c++ cmake fcitx5-devel rpm-build fcitx5
+```
+
+本地打包或源码一键编译安装：
+
+```bash
+# 本地生成 .deb / .rpm 安装包（产物位于 dist/）
+./scripts/build-linux-deb.sh --release
+./scripts/build-linux-rpm.sh --release
+
+# 或直接源码编译安装（默认用户级 ~/.local/；加 --system 安装到 /usr/local）
+./scripts/install-linux.sh --release
+# sudo ./scripts/install-linux.sh --system --release
+
+# 一键卸载（默认保留 ~/.config/azpinyin 与 ~/.local/share/azpinyin/user_dict.tsv；加 --purge 彻底清除）
+./scripts/uninstall-linux.sh
+```
+
+安装完成后：
+- 打开 `fcitx5-configtool` 搜索并添加 **azpinyin 中文拼音**；
+- Linux 默认开启**单按 `Shift`** 在 azpinyin 内部切换中/英文（保留窗口级状态记忆），将 `Ctrl + Space` 留给 Fcitx5 管理系统引擎切换；
+- 通过 Fcitx5 状态栏菜单点击 **设置中心** 或直接运行 `azpinyin-settings` 打开纯 Rust 原生设置窗口。
+
+---
+
 ## 配置文件与用户数据路径
 
 | 运行模式 | `config.toml` 与 `user_dict.tsv` 路径 | 词典 / `.gram` 路径 |
 | :--- | :--- | :--- |
 | Windows 安装版（`Program Files`） | `%APPDATA%\azpinyin\` | `C:\Program Files\azpinyin\data\` |
-| macOS 安装版（`.pkg` 系统级） | `~/Library/Application Support/azpinyin/` | `/Library/Application Support/azpinyin/data/` |
-| macOS 开发安装版（`install-macos.sh`） | `~/Library/Application Support/azpinyin/` | `~/Library/Application Support/azpinyin/data/` |
+| macOS 安装版（`.pkg` 系统级 / 开发版） | `~/Library/Application Support/azpinyin/` | `/Library/Application Support/azpinyin/data/` |
+| Linux 安装版（XDG 标准） | `~/.config/azpinyin/config.toml`<br>`~/.local/share/azpinyin/user_dict.tsv` | `~/.local/share/azpinyin/data/` 或 `/usr/local/share/azpinyin/data/` |
 | 本地开发运行（`target/debug/`） | `<repo>/data/` | `<repo>/data/` |
 
 ---

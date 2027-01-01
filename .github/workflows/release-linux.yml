@@ -1,0 +1,228 @@
+name: Release Linux
+
+on:
+  push:
+    tags:
+      - "linux-v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Auto-increment SemVer (patch | minor | major | custom)"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit version when bump=custom (e.g. 0.2.0)"
+        required: false
+        type: string
+      include_gram:
+        description: "Bundle 366 MB Wanxiang .gram inside packages"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "Publish GitHub Release (linux-v<version>)"
+        required: false
+        default: true
+        type: boolean
+      update_latest:
+        description: "Also sync canonical download assets to rolling 'latest' release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dict:
+    uses: ./.github/workflows/_build-dict.yml
+    with:
+      tag_prefix: "linux-v"
+      bump: ${{ inputs.bump || 'patch' }}
+      custom_version: ${{ inputs.custom_version || '' }}
+      include_gram: ${{ inputs.include_gram || false }}
+
+  build-linux-deb:
+    name: Build Linux .deb (Ubuntu / Debian x86_64)
+    needs: dict
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Fcitx5 & CMake build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ pkg-config libfcitx5core-dev dpkg-dev
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Build .deb package
+        shell: bash
+        run: |
+          chmod +x scripts/build-linux-deb.sh
+          DEB_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
+            DEB_ARGS+=(--include-gram)
+          fi
+          ./scripts/build-linux-deb.sh "${DEB_ARGS[@]}"
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/azpinyin_*.deb
+
+  build-linux-rpm:
+    name: Build Linux .rpm (Fedora / RHEL x86_64)
+    needs: dict
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install Fedora build deps & Rustup
+        shell: bash
+        run: |
+          dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config fcitx5-devel rpm-build curl git findutils tar
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - name: Download compiled dictionary bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: azdict-bundle
+          path: data
+
+      - name: Build .rpm package
+        shell: bash
+        run: |
+          chmod +x scripts/build-linux-rpm.sh
+          RPM_ARGS=(--release --version "${{ needs.dict.outputs.version }}")
+          if [[ "${{ needs.dict.outputs.include_gram }}" == "true" ]]; then
+            RPM_ARGS+=(--include-gram)
+          fi
+          ./scripts/build-linux-rpm.sh "${RPM_ARGS[@]}"
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: dist/azpinyin-*.rpm
+
+  publish-linux:
+    name: Publish Linux Release (.deb + .rpm + PKGBUILD)
+    needs: [dict, build-linux-deb, build-linux-rpm]
+    if: github.ref_type == 'tag' || inputs.create_release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare Arch PKGBUILD, checksums, and canonical latest aliases
+        shell: bash
+        run: |
+          VER="${{ needs.dict.outputs.version }}"
+          TAG="${{ needs.dict.outputs.tag }}"
+          sed -E "s/^pkgver=.*/pkgver=${VER//-/_}/; s/#branch=master/#tag=${TAG}/" \
+            packaging/linux/PKGBUILD > release-assets/PKGBUILD
+
+          cd release-assets
+          DEB_FILE="$(ls -1 azpinyin_*.deb | head -n1)"
+          RPM_FILE="$(ls -1 azpinyin-*.rpm | head -n1)"
+          sha256sum "$DEB_FILE" "$RPM_FILE" PKGBUILD > SHA256SUMS-linux.txt
+
+          mkdir -p ../latest-assets
+          if [[ "$DEB_FILE" == *-full.deb ]]; then
+            DEB_CANON="azpinyin-latest-linux-amd64-full.deb"
+          else
+            DEB_CANON="azpinyin-latest-linux-amd64.deb"
+          fi
+          if [[ "$RPM_FILE" == *-full.rpm ]]; then
+            RPM_CANON="azpinyin-latest-linux-x86_64-full.rpm"
+          else
+            RPM_CANON="azpinyin-latest-linux-x86_64.rpm"
+          fi
+          cp -f "$DEB_FILE" "../latest-assets/$DEB_CANON"
+          cp -f "$RPM_FILE" "../latest-assets/$RPM_CANON"
+          cp -f PKGBUILD "../latest-assets/PKGBUILD"
+          (cd ../latest-assets && sha256sum "$DEB_CANON" "$RPM_CANON" PKGBUILD > SHA256SUMS-linux.txt)
+          cat SHA256SUMS-linux.txt
+
+      - name: Publish versioned Linux release (${{ needs.dict.outputs.tag }})
+        shell: bash
+        run: |
+          TAG="${{ needs.dict.outputs.tag }}"
+          VER="${{ needs.dict.outputs.version }}"
+          cat > release-notes.md <<'EOF'
+          ### Linux (Fcitx5 · Wayland / X11) 安装指南
+
+          - **Ubuntu / Debian (`.deb`)**：
+            ```bash
+            sudo apt install ./azpinyin___VER___amd64.deb
+            systemctl --user enable --now azpinyin-daemon.service
+            fcitx5-remote -r
+            ```
+          - **Fedora / RHEL (`.rpm`)**：
+            ```bash
+            sudo dnf install ./azpinyin-__VER__-1.x86_64.rpm
+            systemctl --user enable --now azpinyin-daemon.service
+            fcitx5-remote -r
+            ```
+          - **Arch Linux / Manjaro (`PKGBUILD`)**：
+            下载下方 `PKGBUILD` 后运行 `makepkg -si` 即可本机编译安装（100% 匹配滚动版 Fcitx5 ABI）。
+
+          安装后在 `fcitx5-configtool` 中添加 **azpinyin 中文拼音**，默认**单按 Shift** 切换中英文，运行 `azpinyin-settings` 打开纯 Rust 原生设置中心。
+          EOF
+          sed -i "s|__VER__|${VER}|g" release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* THIRD_PARTY_NOTICES.md --clobber
+          else
+            gh release create "$TAG" release-assets/* THIRD_PARTY_NOTICES.md \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Linux v${VER}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              --latest=false
+          fi
+
+      - name: Sync canonical Linux assets to rolling 'latest' release
+        if: github.ref_type == 'tag' || inputs.update_latest
+        shell: bash
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --target "$GITHUB_SHA" \
+              --title "azpinyin Latest Downloads (Windows / macOS / Linux)" \
+              --notes "各平台最新稳定版固定直链汇总（由 Windows / macOS / Linux 独立发版流水线按平台自动增量更新，互不影响）。" \
+              --latest
+          fi
+          gh release upload latest latest-assets/* THIRD_PARTY_NOTICES.md --clobber
+          gh release edit latest --latest

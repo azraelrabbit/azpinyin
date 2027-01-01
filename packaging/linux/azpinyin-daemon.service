@@ -1,0 +1,14 @@
+[Unit]
+Description=azpinyin Offline Chinese Pinyin IME Engine Daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/azpinyin-daemon
+Restart=on-failure
+RestartSec=1
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target
