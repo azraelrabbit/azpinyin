@@ -21,7 +21,7 @@ mkdir -p %{buildroot}%{_datadir}/fcitx5/addon
 mkdir -p %{buildroot}%{_datadir}/fcitx5/inputmethod
 mkdir -p %{buildroot}%{_datadir}/azpinyin/data/raw
 mkdir -p %{buildroot}%{_datadir}/applications
-mkdir -p %{buildroot}%{_userunitdir}
+mkdir -p %{buildroot}/usr/lib/systemd/user
 mkdir -p %{buildroot}%{_docdir}/%{name}
 
 install -m 755 %{_sourcedir}/azpinyin-daemon %{buildroot}%{_bindir}/azpinyin-daemon
@@ -30,7 +30,7 @@ install -m 755 %{_sourcedir}/azpinyin.so %{buildroot}%{_libdir}/fcitx5/azpinyin.
 install -m 644 %{_sourcedir}/azpinyin-addon.conf %{buildroot}%{_datadir}/fcitx5/addon/azpinyin.conf
 install -m 644 %{_sourcedir}/azpinyin.conf %{buildroot}%{_datadir}/fcitx5/inputmethod/azpinyin.conf
 install -m 644 %{_sourcedir}/azpinyin-settings.desktop %{buildroot}%{_datadir}/applications/azpinyin-settings.desktop
-install -m 644 %{_sourcedir}/azpinyin-daemon.service %{buildroot}%{_userunitdir}/azpinyin-daemon.service
+install -m 644 %{_sourcedir}/azpinyin-daemon.service %{buildroot}/usr/lib/systemd/user/azpinyin-daemon.service
 install -m 644 %{_sourcedir}/LICENSE %{buildroot}%{_docdir}/%{name}/LICENSE
 install -m 644 %{_sourcedir}/THIRD_PARTY_NOTICES.md %{buildroot}%{_docdir}/%{name}/THIRD_PARTY_NOTICES.md
 
@@ -62,6 +62,6 @@ fi
 %{_datadir}/fcitx5/addon/azpinyin.conf
 %{_datadir}/fcitx5/inputmethod/azpinyin.conf
 %{_datadir}/applications/azpinyin-settings.desktop
-%{_userunitdir}/azpinyin-daemon.service
+/usr/lib/systemd/user/azpinyin-daemon.service
 %{_datadir}/azpinyin/
 %{_docdir}/%{name}/
