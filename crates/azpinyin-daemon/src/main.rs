@@ -22,7 +22,7 @@ use azpinyin_core::{
 use azpinyin_lm::seed::build_seed_lexicon;
 use azpinyin_lm::{GramModel, Lexicon, UserDict};
 use azpinyin_proto::{
-    CandidateItem, CaretRect, DaemonRequest, DaemonResponse, PopupModel, ThemeModel, MOD_ALT,
+    vkey, CandidateItem, CaretRect, DaemonRequest, DaemonResponse, PopupModel, ThemeModel, MOD_ALT,
     MOD_CTRL, MOD_META, MOD_SHIFT,
 };
 
@@ -682,7 +682,7 @@ fn snapshot_to_popup(snap: &UiSnapshot, caret: CaretRect) -> PopupModel {
     }
 }
 
-fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> Option<KeyEvent> {
+fn translate_vkey(vk: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> Option<KeyEvent> {
     let modifiers = Modifiers {
         ctrl: (mods_bits & MOD_CTRL) != 0,
         shift: (mods_bits & MOD_SHIFT) != 0,
@@ -690,59 +690,44 @@ fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> 
         meta: (mods_bits & MOD_META) != 0,
     };
 
-    // Standard Win32 VK_* constants
-    let code = match vkey {
-        0x08 => KeyCode::Backspace,
-        0x09 => KeyCode::Tab,
-        0x0D => KeyCode::Enter,
-        0x1B => KeyCode::Escape,
-        0x20 => KeyCode::Space,
-        0x21 => KeyCode::PageUp,
-        0x22 => KeyCode::PageDown,
-        0x25 => KeyCode::Left,
-        0x26 => KeyCode::Up,
-        0x27 => KeyCode::Right,
-        0x28 => KeyCode::Down,
-        0x2E => KeyCode::Delete,
-        0xA0 | 0x10 => KeyCode::LeftShift,
-        0xA1 => KeyCode::RightShift,
-        0xA2 | 0x11 => KeyCode::LeftCtrl,
-        0xA3 => KeyCode::RightCtrl,
-        0x14 => KeyCode::CapsLock,
-        0xBC if !modifiers.shift => KeyCode::Comma,
-        0xBE if !modifiers.shift => KeyCode::Period,
-        0xBD if !modifiers.shift => KeyCode::Minus,
-        0xBB if !modifiers.shift => KeyCode::Equal,
-        0xDB if !modifiers.shift => KeyCode::LeftBracket,
-        0xDD if !modifiers.shift => KeyCode::RightBracket,
-        _ => {
-            // When Ctrl/Alt/Meta is held, Windows `ToUnicode` often produces ASCII control bytes (< 0x20),
-            // e.g. Ctrl+Shift+F -> 0x06. Prefer VK ASCII mapping (lowercased) so global shortcuts match reliably!
-            if modifiers.ctrl || modifiers.alt || modifiers.meta {
-                if (0x41..=0x5A).contains(&vkey) {
-                    KeyCode::Char(((vkey as u8) as char).to_ascii_lowercase())
-                } else if (0x30..=0x39).contains(&vkey) {
-                    KeyCode::Char((vkey as u8) as char)
-                } else if let Some(c) = ch.filter(|c| !c.is_ascii_control()) {
-                    KeyCode::Char(c.to_ascii_lowercase())
-                } else {
-                    return None;
-                }
-            } else if let Some(c) = ch {
-                KeyCode::Char(c)
-            } else if (0x41..=0x5A).contains(&vkey) {
-                let c = (vkey as u8) as char;
-                KeyCode::Char(if modifiers.shift {
-                    c
-                } else {
-                    c.to_ascii_lowercase()
-                })
-            } else if (0x30..=0x39).contains(&vkey) && !modifiers.shift {
-                KeyCode::Char((vkey as u8) as char)
-            } else {
-                return None;
-            }
+    // Exclude ASCII C0/DEL, C1 controls (0x80..=0x9F), and macOS NSEvent function-key PUA (0xF700..=0xF8FF)
+    let printable_ch = ch.filter(|&c| {
+        let u = c as u32;
+        u >= 0x20 && u != 0x7F && !(0x80..=0x9F).contains(&u) && !(0xF700..=0xF8FF).contains(&u)
+    });
+
+    // Strict separation between physical control keys (`vk != vkey::UNKNOWN`) and text characters (`ch`).
+    // Unmapped/unknown physical keys pass `vk == vkey::UNKNOWN` (0) and are resolved solely via `printable_ch`.
+    let code = if vk != vkey::UNKNOWN {
+        match vk {
+            vkey::BACKSPACE => KeyCode::Backspace,
+            vkey::TAB => KeyCode::Tab,
+            vkey::ENTER => KeyCode::Enter,
+            vkey::CAPS_LOCK => KeyCode::CapsLock,
+            vkey::ESCAPE => KeyCode::Escape,
+            vkey::SPACE => KeyCode::Space,
+            vkey::PAGE_UP => KeyCode::PageUp,
+            vkey::PAGE_DOWN => KeyCode::PageDown,
+            vkey::END | vkey::HOME => return None, // Pass through to host app, never treat as text
+            vkey::LEFT => KeyCode::Left,
+            vkey::UP => KeyCode::Up,
+            vkey::RIGHT => KeyCode::Right,
+            vkey::DOWN => KeyCode::Down,
+            vkey::DELETE => KeyCode::Delete,
+            vkey::LEFT_SHIFT | vkey::SHIFT => KeyCode::LeftShift,
+            vkey::RIGHT_SHIFT => KeyCode::RightShift,
+            vkey::LEFT_CTRL | vkey::CONTROL => KeyCode::LeftCtrl,
+            vkey::RIGHT_CTRL => KeyCode::RightCtrl,
+            vkey::OEM_COMMA if !modifiers.shift => KeyCode::Comma,
+            vkey::OEM_PERIOD if !modifiers.shift => KeyCode::Period,
+            vkey::OEM_MINUS if !modifiers.shift => KeyCode::Minus,
+            vkey::OEM_PLUS if !modifiers.shift => KeyCode::Equal,
+            vkey::OEM_4 if !modifiers.shift => KeyCode::LeftBracket,
+            vkey::OEM_6 if !modifiers.shift => KeyCode::RightBracket,
+            _ => translate_text_or_shortcut(vk, printable_ch, modifiers)?,
         }
+    } else {
+        translate_text_or_shortcut(vkey::UNKNOWN, printable_ch, modifiers)?
     };
 
     Some(KeyEvent {
@@ -750,6 +735,39 @@ fn translate_vkey(vkey: u16, ch: Option<char>, mods_bits: u8, pressed: bool) -> 
         modifiers,
         pressed,
     })
+}
+
+fn translate_text_or_shortcut(
+    vkey: u16,
+    printable_ch: Option<char>,
+    modifiers: Modifiers,
+) -> Option<KeyCode> {
+    // When Ctrl/Alt/Meta is held, OS text APIs often emit control bytes (< 0x20),
+    // e.g. Ctrl+Shift+F -> 0x06. Prefer physical A-Z / 0-9 VK so global shortcuts match reliably.
+    if modifiers.ctrl || modifiers.alt || modifiers.meta {
+        if (0x41..=0x5A).contains(&vkey) {
+            Some(KeyCode::Char(((vkey as u8) as char).to_ascii_lowercase()))
+        } else if (0x30..=0x39).contains(&vkey) {
+            Some(KeyCode::Char((vkey as u8) as char))
+        } else {
+            printable_ch.map(|c| KeyCode::Char(c.to_ascii_lowercase()))
+        }
+    } else if let Some(c) = printable_ch {
+        // Printable text channel takes strict precedence over physical key codes so symbols like
+        // `'`, `!`, `"`, `%`, `&`, `(` can never collide with navigation/control VK_* constants.
+        Some(KeyCode::Char(c))
+    } else if (0x41..=0x5A).contains(&vkey) {
+        let c = (vkey as u8) as char;
+        Some(KeyCode::Char(if modifiers.shift {
+            c
+        } else {
+            c.to_ascii_lowercase()
+        }))
+    } else if (0x30..=0x39).contains(&vkey) && !modifiers.shift {
+        Some(KeyCode::Char((vkey as u8) as char))
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1947,5 +1965,46 @@ mod tests {
             }
             other => panic!("expected KeyWithPopup commit, got {other:?}"),
         }
+
+        // Verify apostrophe via pure text channel (vkey = vkey::UNKNOWN = 0, ch = '\'') acts as syllable
+        // separator (xi'an / yu'e) and NEVER triggers vkey::RIGHT (0x27) cursor movement
+        for (vk, ch) in [(0x58u16, 'x'), (0x49u16, 'i'), (vkey::UNKNOWN, '\''), (0x41u16, 'a'), (0x4Eu16, 'n')] {
+            let _ = st.handle_request(DaemonRequest::KeyEventWithPopup {
+                vkey: vk,
+                ch: Some(ch),
+                mods: 0,
+                pressed: true,
+                caret: CaretRect::default(),
+            });
+        }
+        match st.handle_request(DaemonRequest::GetPopup) {
+            DaemonResponse::Popup(p) => {
+                assert!(p.visible);
+                assert_eq!(p.highlighted, 0, "apostrophe must not advance candidate highlight");
+                assert!(p.preedit.contains('\''), "expected xi'an split preedit, got {}", p.preedit);
+            }
+            other => panic!("expected popup for xi'an, got {other:?}"),
+        }
+
+        // Verify punctuation & Shift+digit symbols strictly stay on the text channel (never collide with VK_*)
+        assert_eq!(
+            translate_vkey(vkey::UNKNOWN, Some('\''), 0, true).map(|e| e.code),
+            Some(KeyCode::Char('\''))
+        );
+        assert_eq!(
+            translate_vkey(vkey::UNKNOWN, Some('"'), MOD_SHIFT, true).map(|e| e.code),
+            Some(KeyCode::Char('"'))
+        );
+        for (vk, sym) in [(0x31u16, '!'), (0x35u16, '%'), (0x37u16, '&'), (0x39u16, '(')] {
+            assert_eq!(
+                translate_vkey(vk, Some(sym), MOD_SHIFT, true).map(|e| e.code),
+                Some(KeyCode::Char(sym))
+            );
+        }
+        // Home / End and macOS function-key PUA / C1 control scalars must pass through (None), never become text
+        assert_eq!(translate_vkey(vkey::HOME, Some('\u{F729}'), 0, true), None);
+        assert_eq!(translate_vkey(vkey::END, Some('\u{F72B}'), 0, true), None);
+        assert_eq!(translate_vkey(vkey::UNKNOWN, Some('\u{F704}'), 0, true), None);
+        assert_eq!(translate_vkey(vkey::UNKNOWN, Some('\u{0085}'), 0, true), None);
     }
 }

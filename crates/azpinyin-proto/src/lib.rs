@@ -7,6 +7,46 @@ pub const MOD_SHIFT: u8 = 1 << 1;
 pub const MOD_ALT: u8 = 1 << 2;
 pub const MOD_META: u8 = 1 << 3;
 
+/// Platform-neutral physical control/navigation key codes shared across Windows TSF, macOS IMKit,
+/// and future Linux (Fcitx5 / IBus) frontends.
+///
+/// Design contract (strict control-key vs. text separation):
+/// - Values intentionally match Win32 `VK_*` constants so Windows TSF passes `wparam` with zero translation.
+/// - Non-Windows frontends (macOS `kVK_*`, Linux XKB keysyms) MUST ONLY map physical control, navigation,
+///   modifier, and shortcut keys to this table; all other keys MUST send `vkey::UNKNOWN` (`0`) so printable
+///   punctuation/symbols (`'`, `"`, `!`, `%`, `&`, `(`, etc.) travel exclusively through the `ch` text channel
+///   and can never collide with control codes (`0x21..=0x2E`).
+pub mod vkey {
+    pub const UNKNOWN: u16 = 0x00;
+    pub const BACKSPACE: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
+    pub const ENTER: u16 = 0x0D;
+    pub const SHIFT: u16 = 0x10;
+    pub const CONTROL: u16 = 0x11;
+    pub const CAPS_LOCK: u16 = 0x14;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const SPACE: u16 = 0x20;
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+    pub const LEFT_SHIFT: u16 = 0xA0;
+    pub const RIGHT_SHIFT: u16 = 0xA1;
+    pub const LEFT_CTRL: u16 = 0xA2;
+    pub const RIGHT_CTRL: u16 = 0xA3;
+    pub const OEM_PLUS: u16 = 0xBB;
+    pub const OEM_COMMA: u16 = 0xBC;
+    pub const OEM_MINUS: u16 = 0xBD;
+    pub const OEM_PERIOD: u16 = 0xBE;
+    pub const OEM_4: u16 = 0xDB; // '['
+    pub const OEM_6: u16 = 0xDD; // ']'
+}
+
 /// Per-user Unix Domain Socket path on macOS / Linux (zero TCP ports).
 pub fn unix_socket_path() -> String {
     format!("/tmp/azpinyin-{}.sock", safe_unix_user())

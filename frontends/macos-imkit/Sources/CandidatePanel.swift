@@ -77,6 +77,7 @@ final class CandidatePanel: NSPanel {
     private let visualEffect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 76))
     private let contentViewBox = CandidateContentView()
     private var toastWorkItem: DispatchWorkItem?
+    private var lastAppliedThemeLine: String = ""
 
     var onSelectCandidate: ((Int, String) -> Void)? {
         didSet { contentViewBox.onSelectCandidate = onSelectCandidate }
@@ -123,12 +124,25 @@ final class CandidatePanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
+    /// Pre-warm CoreText PingFang SC glyph cache and offscreen drawing pipeline at app launch
+    /// so the very first keystroke never pays the 40–150 ms cold font-loading stall.
+    func warmUpRenderer() {
+        contentViewBox.warmUpFonts()
+    }
+
     func applyThemeWireLine(_ line: String) {
+        if line == lastAppliedThemeLine {
+            return
+        }
         if let theme = PanelTheme.parseWireLine(line) {
+            lastAppliedThemeLine = line
             visualEffect.layer?.cornerRadius = theme.cornerRadius
             if let rgb = theme.background.usingColorSpace(.sRGB) {
                 let lum = 0.299 * rgb.redComponent + 0.587 * rgb.greenComponent + 0.114 * rgb.blueComponent
-                visualEffect.appearance = NSAppearance(named: lum >= 0.5 ? .aqua : .darkAqua)
+                let targetName: NSAppearance.Name = lum >= 0.5 ? .aqua : .darkAqua
+                if visualEffect.appearance?.name != targetName {
+                    visualEffect.appearance = NSAppearance(named: targetName)
+                }
             }
             contentViewBox.setTheme(theme)
         }
@@ -225,16 +239,20 @@ final class CandidatePanel: NSPanel {
             }
         }
 
+        let wasVisible = isVisible
         let sizeChanged = frame.size != size
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         setFrame(NSRect(origin: origin, size: size), display: false, animate: false)
         contentViewBox.displayIfNeeded()
         CATransaction.commit()
-        if sizeChanged {
-            invalidateShadow()
+        if !wasVisible {
+            orderFrontRegardless()
+        } else if sizeChanged {
+            DispatchQueue.main.async { [weak self] in
+                self?.invalidateShadow()
+            }
         }
-        orderFrontRegardless()
 
         // Mode Toast (visible with 0 candidates): auto-hide cleanly after 850ms
         if items.isEmpty {
@@ -261,6 +279,25 @@ private final class CandidateContentView: NSView {
     private var commentFont: NSFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
     private var badgeFont: NSFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
 
+    private struct MeasuredCandidate {
+        let label: String
+        let main: String
+        let comment: String
+        let mainSz: NSSize
+        let cmtSz: NSSize
+        let itemW: CGFloat
+        let itemH: CGFloat
+    }
+
+    private var cachedShowHeader: Bool = false
+    private var cachedHasPager: Bool = false
+    private var cachedPreSz: NSSize = .zero
+    private var cachedBadgeSz: NSSize = .zero
+    private var cachedBadgeW: CGFloat = 0
+    private var cachedHeaderH: CGFloat = 20
+    private var cachedPadY: CGFloat = 6.5
+    private var cachedMeasuredItems: [MeasuredCandidate] = []
+
     private var itemHitBoxes: [(NSRect, Int, String)] = []
     private var prevRect: NSRect? = nil
     private var nextRect: NSRect? = nil
@@ -279,6 +316,18 @@ private final class CandidateContentView: NSView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         rebuildFonts()
+    }
+
+    func warmUpFonts() {
+        let sample: NSString = "拼音测试 1. 你好世界"
+        _ = sample.size(withAttributes: [.font: preFont])
+        _ = sample.size(withAttributes: [.font: candFont])
+        _ = sample.size(withAttributes: [.font: commentFont])
+        _ = sample.size(withAttributes: [.font: badgeFont])
+        let img = NSImage(size: NSSize(width: 16, height: 16))
+        img.lockFocus()
+        sample.draw(at: .zero, withAttributes: [.font: candFont, .foregroundColor: theme.text])
+        img.unlockFocus()
     }
 
     func setTheme(_ newTheme: PanelTheme) {
@@ -323,8 +372,8 @@ private final class CandidateContentView: NSView {
 
         let showHeader = theme.showPreeditInPopup || items.isEmpty
         let hasPager = hasPrevPage || hasNextPage
-        let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
-        let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
+        let preSz = showHeader ? (preedit as NSString).size(withAttributes: [.font: preFont]) : .zero
+        let badgeSz = showHeader ? (badge as NSString).size(withAttributes: [.font: badgeFont]) : .zero
         let badgeW = badgeSz.width + 12
         let headerH = max(20, max(preSz.height, badgeSz.height + 4))
         let pagerW: CGFloat = hasPager ? 42 : 0
@@ -332,29 +381,46 @@ private final class CandidateContentView: NSView {
 
         var candsW: CGFloat = 0
         var candsH: CGFloat = 0
+        var measured: [MeasuredCandidate] = []
+        measured.reserveCapacity(items.count)
         if theme.isVertical {
             for (i, item) in items.enumerated() {
                 if i > 0 { candsH += 4 }
-                let mainSz = ("\(item.0). \(item.1)" as NSString).size(withAttributes: [.font: candFont])
+                let main = "\(item.0). \(item.1)"
+                let mainSz = (main as NSString).size(withAttributes: [.font: candFont])
                 let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
                 let rowW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
                 let rowH = max(mainSz.height, cmtSz.height) + 8
+                measured.append(MeasuredCandidate(label: item.0, main: main, comment: item.2, mainSz: mainSz, cmtSz: cmtSz, itemW: rowW, itemH: rowH))
                 candsW = max(candsW, rowW)
                 candsH += rowH
             }
         } else {
             for (i, item) in items.enumerated() {
                 if i > 0 { candsW += theme.itemGap }
-                let mainSz = ("\(item.0). \(item.1)" as NSString).size(withAttributes: [.font: candFont])
+                let main = "\(item.0). \(item.1)"
+                let mainSz = (main as NSString).size(withAttributes: [.font: candFont])
                 let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
-                candsW += mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
-                candsH = max(candsH, max(mainSz.height, cmtSz.height) + 8)
+                let itemW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
+                let itemH = max(mainSz.height, cmtSz.height) + 8
+                measured.append(MeasuredCandidate(label: item.0, main: main, comment: item.2, mainSz: mainSz, cmtSz: cmtSz, itemW: itemW, itemH: itemH))
+                candsW += itemW
+                candsH = max(candsH, itemH)
             }
         }
 
         let inlinePagerW: CGFloat = (!showHeader && hasPager && !theme.isVertical) ? 38 : 0
         let footerPagerH: CGFloat = (!showHeader && hasPager && theme.isVertical) ? 22 : 0
         let padY: CGFloat = showHeader ? theme.paddingY : min(theme.paddingY, 6.5)
+
+        cachedShowHeader = showHeader
+        cachedHasPager = hasPager
+        cachedPreSz = preSz
+        cachedBadgeSz = badgeSz
+        cachedBadgeW = badgeW
+        cachedHeaderH = headerH
+        cachedPadY = padY
+        cachedMeasuredItems = measured
 
         let minContentW: CGFloat = showHeader ? 150 : 88
         let maxContentW = max(240, maxWidth - theme.paddingX * 2)
@@ -410,13 +476,12 @@ private final class CandidateContentView: NSView {
         NSGraphicsContext.saveGraphicsState()
         cardPath.addClip()
 
-        let showHeader = theme.showPreeditInPopup || items.isEmpty
-        let hasPager = hasPrevPage || hasNextPage
-        let preSz = (preedit as NSString).size(withAttributes: [.font: preFont])
-        let badgeSz = (badge as NSString).size(withAttributes: [.font: badgeFont])
-        let badgeW = badgeSz.width + 12
-        let headerH = max(20, max(preSz.height, badgeSz.height + 4))
-        let padY: CGFloat = showHeader ? theme.paddingY : min(theme.paddingY, 6.5)
+        let showHeader = cachedShowHeader
+        let hasPager = cachedHasPager
+        let badgeSz = cachedBadgeSz
+        let badgeW = cachedBadgeW
+        let headerH = cachedHeaderH
+        let padY = cachedPadY
 
         prevRect = nil
         nextRect = nil
@@ -478,16 +543,16 @@ private final class CandidateContentView: NSView {
         let fullRowW = bounds.width - theme.paddingX * 2
         var maxRowH: CGFloat = 0
 
-        for (idx, item) in items.enumerated() {
-            let main = "\(item.0). \(item.1)"
-            let mainSz = (main as NSString).size(withAttributes: [.font: candFont])
-            let cmtSz = item.2.isEmpty ? .zero : (item.2 as NSString).size(withAttributes: [.font: commentFont])
-            let itemW = mainSz.width + (item.2.isEmpty ? 0 : cmtSz.width + 5) + 14
-            let itemH = max(mainSz.height, cmtSz.height) + 8
+        for (idx, item) in cachedMeasuredItems.enumerated() {
+            let main = item.main
+            let mainSz = item.mainSz
+            let cmtSz = item.cmtSz
+            let itemW = item.itemW
+            let itemH = item.itemH
             maxRowH = max(maxRowH, itemH)
             let boxW = theme.isVertical ? fullRowW : itemW
             let pill = NSRect(x: curX, y: curY, width: boxW, height: itemH)
-            itemHitBoxes.append((pill, idx, item.0))
+            itemHitBoxes.append((pill, idx, item.label))
 
             let isHl = idx == highlighted
             if isHl {
@@ -499,9 +564,9 @@ private final class CandidateContentView: NSView {
                 at: NSPoint(x: curX + 7, y: curY + (itemH - mainSz.height) / 2),
                 withAttributes: [.font: candFont, .foregroundColor: fg]
             )
-            if !item.2.isEmpty {
+            if !item.comment.isEmpty {
                 let cFg = isHl ? theme.highlightText.withAlphaComponent(0.85) : theme.commentText
-                (item.2 as NSString).draw(
+                (item.comment as NSString).draw(
                     at: NSPoint(x: curX + 7 + mainSz.width + 5, y: curY + (itemH - cmtSz.height) / 2),
                     withAttributes: [.font: commentFont, .foregroundColor: cFg]
                 )

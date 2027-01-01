@@ -255,10 +255,25 @@ final class AzPinyinController: IMKInputController {
     private static weak var activeController: AzPinyinController?
     private static var cachedStatus = (chinese: true, chinesePunct: false, traditional: false, fullWidth: false)
     private static var cachedThemeId = "fluent_dark"
+    private static var themeSyncedOnce = false
+    private static var lastThemeSyncTime: TimeInterval = 0
     private weak var currentClient: AnyObject?
 
     static func warmUpPanel() {
-        _ = Self.panel
+        Self.panel.warmUpRenderer()
+    }
+
+    static func syncInitialThemeIfNeeded() {
+        guard !themeSyncedOnce else { return }
+        if let line = Self.sharedIpc.sendLine("GETTHEME\n", allowReviveWait: false) {
+            Self.panel.applyThemeWireLine(line)
+            let parts = line.trimmingCharacters(in: .newlines).split(separator: "\t", omittingEmptySubsequences: false)
+            if parts.count >= 2, parts[0] == "THEME" {
+                Self.cachedThemeId = wireUnesc(String(parts[1]))
+            }
+            themeSyncedOnce = true
+            lastThemeSyncTime = ProcessInfo.processInfo.systemUptime
+        }
     }
 
     private var isComposingLocally = false
@@ -273,6 +288,9 @@ final class AzPinyinController: IMKInputController {
     private var lastSecureMode = false
     private var lastValidAnchorRect: NSRect = .zero
     private var lastValidAnchorTime: TimeInterval = 0
+    /// Cached anchor rect for the current active composition (start of marked text stays fixed across keystrokes #2..#N).
+    private var compositionAnchorRect: NSRect? = nil
+    private var pendingContextWorkItem: DispatchWorkItem? = nil
 
     private func syncSecureMode(force: Bool = false, allowReviveWait: Bool = true) {
         let isSecure = IsSecureEventInputEnabled()
@@ -282,14 +300,21 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
-    private func syncClientFocus(_ client: IMKTextInput) {
+    private func cancelPendingContextSync() {
+        pendingContextWorkItem?.cancel()
+        pendingContextWorkItem = nil
+    }
+
+    private func syncClientFocus(_ client: IMKTextInput, isKeystrokePath: Bool = false) {
         let appId = (client.bundleIdentifier() ?? "unknown").lowercased()
         lastAppId = appId
         let winId = computeStableWindowId(client: client, appId: appId)
         if ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
             focusSynced = true
-            syncSecureMode(force: true, allowReviveWait: false)
-            syncThemeFromDaemon(allowReviveWait: false)
+            syncSecureMode(force: false, allowReviveWait: false)
+            if !isKeystrokePath {
+                scheduleIdleThemeRefreshIfNeeded()
+            }
         } else {
             focusSynced = false
             // Daemon is still cold-starting: never stall main thread;
@@ -298,8 +323,8 @@ final class AzPinyinController: IMKInputController {
                 guard let self = self, Self.activeController === self else { return }
                 if self.ipc.sendLine("FOCUS\t\(wireEsc(appId))\t\(winId)\n", allowReviveWait: false) != nil {
                     self.focusSynced = true
-                    self.syncSecureMode(force: true, allowReviveWait: false)
-                    self.syncThemeFromDaemon(allowReviveWait: false)
+                    self.syncSecureMode(force: false, allowReviveWait: false)
+                    Self.syncInitialThemeIfNeeded()
                 }
             }
         }
@@ -316,8 +341,10 @@ final class AzPinyinController: IMKInputController {
                     replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
                 )
             }
+            ctrl.cancelPendingContextSync()
             ctrl.isComposingLocally = false
             ctrl.currentPreedit = ""
+            ctrl.compositionAnchorRect = nil
             ctrl.focusSynced = false
             ctrl.tapModifierArmed = nil
             ctrl.ctrlShiftChordArmed = false
@@ -343,8 +370,10 @@ final class AzPinyinController: IMKInputController {
         super.activateServer(sender)
         Self.activeController = self
         currentClient = sender as AnyObject
+        cancelPendingContextSync()
         isComposingLocally = false
         currentPreedit = ""
+        compositionAnchorRect = nil
         focusSynced = false
         tapModifierArmed = nil
         ctrlShiftChordArmed = false
@@ -375,8 +404,10 @@ final class AzPinyinController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
         }
+        cancelPendingContextSync()
         isComposingLocally = false
         currentPreedit = ""
+        compositionAnchorRect = nil
         focusSynced = false
         tapModifierArmed = nil
         ctrlShiftChordArmed = false
@@ -415,8 +446,10 @@ final class AzPinyinController: IMKInputController {
             )
         }
         _ = ipc.sendLine("BLUR\n", allowReviveWait: false)
+        cancelPendingContextSync()
         isComposingLocally = false
         currentPreedit = ""
+        compositionAnchorRect = nil
         Self.panel.hidePanel()
     }
 
@@ -432,7 +465,7 @@ final class AzPinyinController: IMKInputController {
         Self.activeController = self
         currentClient = client as AnyObject
         if !focusSynced {
-            syncClientFocus(client)
+            syncClientFocus(client, isKeystrokePath: true)
         }
 
         // Detect Ctrl+Shift chord and optional solo Shift/Ctrl tap cleanly via flagsChanged:
@@ -528,10 +561,10 @@ final class AzPinyinController: IMKInputController {
         let mods = encodeModifiers(event.modifierFlags)
         // MacBook ergonomics: Ctrl+Backspace while composing maps to Forward Delete (0x2E) for DeleteUserCandidate
         let vkey: UInt16
-        if isComposingLocally && event.keyCode == 51 && mods == 1 {
+        if isComposingLocally && Int(event.keyCode) == kVK_Delete && mods == 1 {
             vkey = 0x2E
         } else {
-            vkey = mapMacKeyCodeToVk(event.keyCode, chars: event.charactersIgnoringModifiers)
+            vkey = mapMacKeyCodeToVk(event.keyCode)
         }
         let ch = resolveEventChar(event, mods: mods)
 
@@ -752,13 +785,7 @@ final class AzPinyinController: IMKInputController {
 
     private func handlePanelSelect(label: String) {
         guard let client = currentClient as? IMKTextInput, let ch = label.first else { return }
-        let vkey: UInt16
-        if let scalar = label.uppercased().unicodeScalars.first, scalar.isASCII {
-            vkey = UInt16(scalar.value)
-        } else {
-            vkey = 0
-        }
-        _ = dispatchKey(vkey: vkey, ch: ch, mods: 0, pressed: true, client: client)
+        _ = dispatchKey(vkey: Self.vkUnknown, ch: ch, mods: 0, pressed: true, client: client)
     }
 
     private func handlePanelPage(vkey: UInt16) {
@@ -812,7 +839,12 @@ final class AzPinyinController: IMKInputController {
         if !preedit.isEmpty {
             let startedNewComposition = !isComposingLocally
             if hasCommit {
+                cancelPendingContextSync()
+                compositionAnchorRect = nil
                 client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            } else if !startedNewComposition {
+                // Keystroke #2+ arrived quickly: cancel any deferred context-sync XPC so fast typists never stall
+                cancelPendingContextSync()
             }
             isComposingLocally = true
             currentPreedit = preedit
@@ -828,7 +860,17 @@ final class AzPinyinController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
             if popupVisible {
-                let anchorRect = queryAnchorRect(client: client)
+                // Reuse cached composition anchor on keystrokes #2..#N to eliminate redundant cross-process XPCs
+                let anchorRect: NSRect
+                if let cached = compositionAnchorRect {
+                    anchorRect = cached
+                } else {
+                    let queried = queryAnchorRect(client: client)
+                    if !isDegenerateAnchorRect(queried) && !isSuspiciousLeftEdge(queried) {
+                        compositionAnchorRect = queried
+                    }
+                    anchorRect = queried
+                }
                 Self.panel.updateFromPopupParts(parts.dropFirst(5), anchorRect: anchorRect)
             } else {
                 Self.panel.hidePanel()
@@ -837,6 +879,8 @@ final class AzPinyinController: IMKInputController {
                 scheduleAsyncContextSync(client: client)
             }
         } else {
+            cancelPendingContextSync()
+            compositionAnchorRect = nil
             // Hide panel IMMEDIATELY before `insertText` for instant Space-commit responsiveness
             if !popupVisible {
                 Self.panel.hidePanel()
@@ -863,8 +907,11 @@ final class AzPinyinController: IMKInputController {
     }
 
     private func scheduleAsyncContextSync(client: IMKTextInput) {
+        cancelPendingContextSync()
         let clientObj = client as AnyObject
-        DispatchQueue.main.async { [weak self, weak clientObj] in
+        // Defer 35ms (after WindowServer composites keystroke #1's panel) and auto-cancel if
+        // keystroke #2 or Space arrives sooner — prevents `attributedSubstring` XPC from stalling keystroke #1!
+        let work = DispatchWorkItem { [weak self, weak clientObj] in
             guard let self = self,
                   self.isComposingLocally,
                   Self.activeController === self,
@@ -874,10 +921,13 @@ final class AzPinyinController: IMKInputController {
             else {
                 return
             }
+            self.pendingContextWorkItem = nil
             if let ctx = self.extractPrecedingContext(client: activeClient, beforeMarkedText: true), !ctx.isEmpty {
                 _ = self.ipc.sendLine("CTX\t\(wireEsc(ctx))\n", allowReviveWait: false)
             }
         }
+        pendingContextWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
     private func showPendingPopupIfAny() {
@@ -893,6 +943,15 @@ final class AzPinyinController: IMKInputController {
         }
     }
 
+    private func scheduleIdleThemeRefreshIfNeeded() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !Self.themeSyncedOnce || now - Self.lastThemeSyncTime >= 3.0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self = self, !self.isComposingLocally else { return }
+            self.syncThemeFromDaemon(allowReviveWait: false)
+        }
+    }
+
     private func syncThemeFromDaemon(allowReviveWait: Bool = true) {
         if let line = ipc.sendLine("GETTHEME\n", allowReviveWait: allowReviveWait) {
             Self.panel.applyThemeWireLine(line)
@@ -900,6 +959,8 @@ final class AzPinyinController: IMKInputController {
             if parts.count >= 2, parts[0] == "THEME" {
                 Self.cachedThemeId = wireUnesc(String(parts[1]))
             }
+            Self.themeSyncedOnce = true
+            Self.lastThemeSyncTime = ProcessInfo.processInfo.systemUptime
         }
     }
 
@@ -1027,49 +1088,103 @@ final class AzPinyinController: IMKInputController {
         return m
     }
 
-    private func resolveEventChar(_ event: NSEvent, mods: UInt8) -> Character? {
-        // When Control is held, macOS reports ASCII control characters (0x00..0x1F) in `event.characters`;
-        // fall back to `charactersIgnoringModifiers` so shortcuts like Ctrl+. and Ctrl+; preserve the key char.
-        if (mods & 1) != 0 {
-            if let ch = event.charactersIgnoringModifiers?.first {
-                return ch
-            }
-        }
-        if let ch = event.characters?.first {
-            if let scalar = ch.unicodeScalars.first, scalar.value < 0x20,
-               let fallback = event.charactersIgnoringModifiers?.first {
-                return fallback
-            }
-            return ch
-        }
-        return event.charactersIgnoringModifiers?.first
+    private static let vkUnknown: UInt16 = 0
+
+    private func isPrintableInputChar(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first else { return false }
+        let v = scalar.value
+        // Exclude ASCII control bytes, DEL, and macOS NSEvent function-key PUA range (0xF700..0xF8FF)
+        return v >= 0x20 && v != 0x7F && !(0xF700...0xF8FF).contains(v)
     }
 
-    private func mapMacKeyCodeToVk(_ keyCode: UInt16, chars: String?) -> UInt16 {
-        switch keyCode {
-        case 51: return 0x08 // Backspace
-        case 48: return 0x09 // Tab
-        case 36, 76: return 0x0D // Return / Numpad Enter
-        case 53: return 0x1B // Escape
-        case 49: return 0x20 // Space
-        case 116: return 0x21 // PageUp
-        case 121: return 0x22 // PageDown
-        case 123: return 0x25 // Left
-        case 126: return 0x26 // Up
-        case 124: return 0x27 // Right
-        case 125: return 0x28 // Down
-        case 117: return 0x2E // Forward Delete
-        case 43: return 0xBC // Comma
-        case 47: return 0xBE // Period
-        case 27: return 0xBD // Minus
-        case 24: return 0xBB // Equal
-        case 33: return 0xDB // LeftBracket '['
-        case 30: return 0xDD // RightBracket ']'
-        default:
-            if let scalar = chars?.uppercased().unicodeScalars.first, scalar.isASCII {
-                return UInt16(scalar.value)
+    private func resolveEventChar(_ event: NSEvent, mods: UInt8) -> Character? {
+        // Text channel only: returns printable character text (never control/function-key PUA scalars).
+        // When Control is held, macOS reports ASCII control bytes (< 0x20) in `event.characters`, so
+        // fall back to `charactersIgnoringModifiers` for shortcuts like Ctrl+.
+        if (mods & 1) != 0 {
+            if let ch = event.charactersIgnoringModifiers?.first, isPrintableInputChar(ch) {
+                return ch
             }
-            return 0
+            return nil
+        }
+        if let ch = event.characters?.first, isPrintableInputChar(ch) {
+            return ch
+        }
+        return nil
+    }
+
+    /// Physical control-key channel ONLY (`kVK_*` -> Win32 `VK_*`).
+    /// Never performs ASCII-to-VK fallback: unlisted keys (quotes, punctuation, symbols, numpad ops)
+    /// return `vkUnknown` (0) and travel purely through the character channel (`resolveEventChar`).
+    private func mapMacKeyCodeToVk(_ keyCode: UInt16) -> UInt16 {
+        switch Int(keyCode) {
+        // Control & navigation keys
+        case kVK_Delete: return 0x08
+        case kVK_Tab: return 0x09
+        case kVK_Return, kVK_ANSI_KeypadEnter: return 0x0D
+        case kVK_CapsLock: return 0x14
+        case kVK_Escape: return 0x1B
+        case kVK_Space: return 0x20
+        case kVK_PageUp: return 0x21
+        case kVK_PageDown: return 0x22
+        case kVK_End: return 0x23
+        case kVK_Home: return 0x24
+        case kVK_LeftArrow: return 0x25
+        case kVK_UpArrow: return 0x26
+        case kVK_RightArrow: return 0x27
+        case kVK_DownArrow: return 0x28
+        case kVK_ForwardDelete: return 0x2E
+
+        // Keymap-bound punctuation (paging / word-edge / Ctrl+.)
+        case kVK_ANSI_Comma: return 0xBC
+        case kVK_ANSI_Period: return 0xBE
+        case kVK_ANSI_Minus: return 0xBD
+        case kVK_ANSI_Equal: return 0xBB
+        case kVK_ANSI_LeftBracket: return 0xDB
+        case kVK_ANSI_RightBracket: return 0xDD
+
+        // Explicit physical ANSI digits (0-9)
+        case kVK_ANSI_0: return 0x30
+        case kVK_ANSI_1: return 0x31
+        case kVK_ANSI_2: return 0x32
+        case kVK_ANSI_3: return 0x33
+        case kVK_ANSI_4: return 0x34
+        case kVK_ANSI_5: return 0x35
+        case kVK_ANSI_6: return 0x36
+        case kVK_ANSI_7: return 0x37
+        case kVK_ANSI_8: return 0x38
+        case kVK_ANSI_9: return 0x39
+
+        // Explicit physical ANSI letters (A-Z, needed for Ctrl/Alt/Meta shortcuts like Ctrl+Shift+F)
+        case kVK_ANSI_A: return 0x41
+        case kVK_ANSI_B: return 0x42
+        case kVK_ANSI_C: return 0x43
+        case kVK_ANSI_D: return 0x44
+        case kVK_ANSI_E: return 0x45
+        case kVK_ANSI_F: return 0x46
+        case kVK_ANSI_G: return 0x47
+        case kVK_ANSI_H: return 0x48
+        case kVK_ANSI_I: return 0x49
+        case kVK_ANSI_J: return 0x4A
+        case kVK_ANSI_K: return 0x4B
+        case kVK_ANSI_L: return 0x4C
+        case kVK_ANSI_M: return 0x4D
+        case kVK_ANSI_N: return 0x4E
+        case kVK_ANSI_O: return 0x4F
+        case kVK_ANSI_P: return 0x50
+        case kVK_ANSI_Q: return 0x51
+        case kVK_ANSI_R: return 0x52
+        case kVK_ANSI_S: return 0x53
+        case kVK_ANSI_T: return 0x54
+        case kVK_ANSI_U: return 0x55
+        case kVK_ANSI_V: return 0x56
+        case kVK_ANSI_W: return 0x57
+        case kVK_ANSI_X: return 0x58
+        case kVK_ANSI_Y: return 0x59
+        case kVK_ANSI_Z: return 0x5A
+
+        default:
+            return Self.vkUnknown
         }
     }
 }
@@ -1223,9 +1338,12 @@ enum AzPinyinApp {
         let app = NSApplication.shared
         app.delegate = Self.appDelegate
         Self.server = IMKServer(name: "AzPinyin_Connection", bundleIdentifier: bundleId)
-        UnixIpcClient.warmUpDaemonInBackground()
+        UnixIpcClient.warmUpDaemonInBackground {
+            AzPinyinController.syncInitialThemeIfNeeded()
+        }
         DispatchQueue.main.async {
             AzPinyinController.warmUpPanel()
+            AzPinyinController.syncInitialThemeIfNeeded()
         }
         app.run()
     }
