@@ -119,9 +119,24 @@ jobs:
         run: |
           mkdir -p data/raw/wanxiang
           git clone --depth 1 https://github.com/amzxyz/rime-wanxiang-data.git data/raw/wanxiang/repo
-          WX_DIR="$(find data/raw/wanxiang/repo -name 'jichu.dict.yaml' -printf '%h\n' | head -n1)"
-          if [[ -z "$WX_DIR" ]]; then
-            echo "Error: could not locate Wanxiang jichu.dict.yaml" >&2
+          if [[ -f "data/raw/wanxiang/repo/dicts/jichu.dict.yaml" ]]; then
+            WX_DIR="data/raw/wanxiang/repo/dicts"
+          else
+            WX_DIR="$(find data/raw/wanxiang/repo -name 'jichu.dict.yaml' ! -path '*hant*' ! -path '*trad*' -printf '%h\n' | sort | head -n1)"
+          fi
+          if [[ -z "$WX_DIR" || ! -f "$WX_DIR/jichu.dict.yaml" ]]; then
+            echo "Error: could not locate Simplified Wanxiang dicts/jichu.dict.yaml" >&2
+            find data/raw/wanxiang/repo -name 'jichu.dict.yaml' >&2 || true
+            exit 1
+          fi
+          echo "Selected Simplified Wanxiang dict dir: $WX_DIR"
+          # Hard guard: fail immediately if CI ever accidentally picks dicts_hant (Traditional)
+          if ! grep -qE '^频率[[:space:]]' "$WX_DIR/jichu.dict.yaml" \
+            || ! grep -qE '^余额[[:space:]]' "$WX_DIR/jichu.dict.yaml" \
+            || ! grep -qE '^词频[[:space:]]' "$WX_DIR/jichu.dict.yaml" \
+            || ! grep -qE '^频[[:space:]]' "$WX_DIR/zi.dict.yaml" \
+            || grep -qE '^(頻率|餘額|詞頻)[[:space:]]' "$WX_DIR/jichu.dict.yaml"; then
+            echo "Error: $WX_DIR failed Simplified Chinese dictionary sanity check (suspected dicts_hant)!" >&2
             exit 1
           fi
 
