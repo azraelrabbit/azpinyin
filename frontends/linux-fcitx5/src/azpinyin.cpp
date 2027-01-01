@@ -287,8 +287,8 @@ std::string extractPrecedingContext(fcitx::InputContext *ic) {
     size_t clamped_cursor = std::min<size_t>(cursor_chars, total_chars);
     size_t start_char = (clamped_cursor > 12) ? (clamped_cursor - 12) : 0;
 
-    const char *start_ptr = fcitx::utf8::nthChar(text.c_str(), start_char);
-    const char *end_ptr = fcitx::utf8::nthChar(start_ptr, clamped_cursor - start_char);
+    const char *start_ptr = fcitx::utf8::nextNChar(text.c_str(), start_char);
+    const char *end_ptr = fcitx::utf8::nextNChar(start_ptr, clamped_cursor - start_char);
     std::string slice(start_ptr, static_cast<size_t>(end_ptr - start_ptr));
 
     // Trim at sentence/line breakers so unrelated previous sentences never pollute context.
