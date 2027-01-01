@@ -173,18 +173,6 @@ impl Default for Keymap {
         let mut global_bindings = HashMap::new();
         global_bindings.insert(KeyChord::new(Modifiers::CTRL, KeyCode::Period), Action::TogglePunctuation);
         global_bindings.insert(KeyChord::new(Modifiers::CTRL, KeyCode::Space), Action::ToggleLanguage);
-        global_bindings.insert(
-            KeyChord::new(
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    alt: false,
-                    meta: false,
-                },
-                KeyCode::Char('f'),
-            ),
-            Action::ToggleTraditional,
-        );
 
         let mut composing_bindings = HashMap::new();
         composing_bindings.insert(KeyChord::new(Modifiers::NONE, KeyCode::Space), Action::CommitSelected);

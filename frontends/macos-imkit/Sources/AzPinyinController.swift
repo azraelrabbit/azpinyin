@@ -635,9 +635,8 @@ final class AzPinyinController: IMKInputController {
         let tradItem = NSMenuItem(
             title: "繁体中文",
             action: #selector(menuToggleTraditional(_:)),
-            keyEquivalent: "f"
+            keyEquivalent: ""
         )
-        tradItem.keyEquivalentModifierMask = [.control, .shift]
         tradItem.target = self
         tradItem.state = st.traditional ? .on : .off
         applySymbol(tradItem, name: "character.book.closed")

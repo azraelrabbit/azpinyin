@@ -802,11 +802,11 @@ impl SettingsApp {
             setting_row(
                 ui,
                 "简/繁体中文切换",
-                Some("例如 Ctrl+Shift+F（清空表示禁用）"),
+                Some("默认留空以免与 IDE/浏览器全局搜索 Ctrl+Shift+F 冲突；可按需手动绑定如 Ctrl+Alt+Shift+F"),
                 |ui| {
                     ui.text_input(&mut self.cfg.key_toggle_traditional)
-                        .placeholder("Ctrl+Shift+F")
-                        .w(180);
+                        .placeholder("留空表示仅从托盘/菜单栏切换")
+                        .w(210);
                 },
             );
 

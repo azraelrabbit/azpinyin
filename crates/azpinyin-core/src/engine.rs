@@ -5,7 +5,7 @@ use azpinyin_lm::{GramModel, Lexicon, UserDict};
 
 use crate::decoder::{decode_cached, Candidate, DecodeCache, DecoderConfig};
 use crate::keymap::{Action, KeyCode, KeyEvent, Keymap};
-use crate::opencc::{convert_to_traditional, TraditionalStyle};
+use crate::opencc::{contains_traditional_only_char, convert_to_traditional, TraditionalStyle};
 use crate::reranker::{NoopReranker, Reranker};
 use crate::state::{to_full_width_char, to_full_width_str, InputState, LanguageMode, StateManager};
 use crate::vmode::{DateTimeInfo, VMode};
@@ -634,6 +634,9 @@ impl Engine {
             }
             Action::ToggleTraditional => {
                 self.state_mgr.toggle_traditional();
+                if self.is_composing() {
+                    self.recompute();
+                }
             }
             Action::CommitSelected => {
                 if self.candidates.is_empty() {
@@ -732,7 +735,8 @@ impl Engine {
 
     fn take_raw_commit(&mut self) -> String {
         let mut out = std::mem::take(&mut self.locked_prefix_text);
-        out.push_str(&self.raw_input);
+        let cleaned_raw = strip_pinyin_separators(&self.raw_input);
+        out.push_str(&cleaned_raw);
         self.clear_composition();
         out
     }
@@ -863,6 +867,20 @@ impl Engine {
         self.preedit = res.preedit;
         let mut cands = res.candidates;
 
+        // In Simplified Chinese mode, keep candidates strictly Simplified by filtering out
+        // Traditional-only variants from `zi.dict.yaml` / mixed tables (e.g. `詞`, `於`, `與`,
+        // `語`, `預`, `餘`, `後`, `帶`, `這`, `髮`, `複`, `鐘`, `製`), while preserving a safety
+        // fallback if an ultra-rare reading has no Simplified candidate at all.
+        // Traditional candidates appear only after explicitly switching to Traditional mode.
+        if !self.state_mgr.current().traditional {
+            let has_non_trad = cands
+                .iter()
+                .any(|c| c.is_english || !contains_traditional_only_char(&c.text));
+            if has_non_trad {
+                cands.retain(|c| c.is_english || !contains_traditional_only_char(&c.text));
+            }
+        }
+
         // Lightweight Qingjian-style `rq` / `sj` / `xq` quick date/time suggestions (placed cleanly after top Chinese word)
         let lower_raw = self.raw_input.to_ascii_lowercase();
         if self.enable_vmode && matches!(lower_raw.as_str(), "rq" | "sj" | "xq") {
@@ -924,6 +942,42 @@ impl Engine {
             .rerank(ctx_before.unwrap_or_default(), &self.raw_input, &mut cands);
         self.candidates = cands;
     }
+}
+
+/// Strip pinyin syllable separators (`'`) when committing raw ASCII via Enter (`CommitRaw`),
+/// while preserving genuine English contractions (`don't`, `it's`, `I'm`, `we're`, `you've`, `I'll`, `I'd`).
+fn strip_pinyin_separators(raw: &str) -> String {
+    if !raw.contains('\'') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == '\'' {
+            let prev_alpha = i > 0 && bytes[i - 1].is_ascii_alphabetic();
+            let rest = &raw[i + 1..];
+            let suffix_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphabetic())
+                .count();
+            let suffix = rest[..suffix_len].to_ascii_lowercase();
+            let is_en_contraction = prev_alpha
+                && matches!(
+                    suffix.as_str(),
+                    "t" | "s" | "m" | "d" | "re" | "ve" | "ll"
+                );
+            if is_en_contraction {
+                out.push('\'');
+            }
+        } else {
+            out.push(ch);
+        }
+        i += ch_len;
+    }
+    out
 }
 
 fn needs_cn_en_space(left: &str, right: &str) -> bool {
@@ -1232,13 +1286,27 @@ mod tests {
         let mut engine = Engine::new(build_seed_lexicon(), UserDict::new());
         engine.on_focus_change("notepad.exe", 15);
 
-        // Ctrl+Shift+F toggles Traditional mode (case-insensitive char matching)
-        let toggle_ev = KeyEvent {
+        // Ctrl+Shift+F MUST NOT be bound by default (protects IDE/browser Global Search)
+        let ctrl_shift_f = KeyEvent {
             code: KeyCode::Char('F'),
             modifiers: Modifiers {
                 ctrl: true,
                 shift: true,
                 alt: false,
+                meta: false,
+            },
+            pressed: true,
+        };
+        assert!(!engine.would_handle_key(ctrl_shift_f));
+
+        // Explicitly bound Traditional toggle works cleanly (case-insensitive char matching)
+        assert!(engine.keymap.bind_global("Ctrl+Alt+Shift+F", Action::ToggleTraditional));
+        let toggle_ev = KeyEvent {
+            code: KeyCode::Char('F'),
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: true,
+                alt: true,
                 meta: false,
             },
             pressed: true,
@@ -1328,5 +1396,81 @@ mod tests {
             pressed: true,
         });
         assert!(engine.user_dict.lookup("shu'ru'fa").is_empty());
+    }
+
+    #[test]
+    fn enter_commit_raw_strips_pinyin_apostrophe_and_keeps_english_contractions() {
+        let mut engine = Engine::new(build_seed_lexicon(), UserDict::new());
+        engine.on_focus_change("notepad.exe", 17);
+
+        // Multi-syllable pinyin without user-typed apostrophe -> Enter commits clean ASCII without `'`
+        let snap1 = engine.type_ascii("shurufa");
+        assert!(snap1.preedit.contains('\''));
+        let enter_ev = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            pressed: true,
+        };
+        let out1 = engine.process_key(enter_ev);
+        assert_eq!(out1.commit_text.as_deref(), Some("shurufa"));
+
+        // Explicit pinyin separator `yu'e` -> Enter strips separator `'`
+        engine.type_ascii("yu'e");
+        let out2 = engine.process_key(enter_ev);
+        assert_eq!(out2.commit_text.as_deref(), Some("yue"));
+
+        // Genuine English contraction `don't` -> Enter preserves `'`
+        engine.type_ascii("don't");
+        let out3 = engine.process_key(enter_ev);
+        assert_eq!(out3.commit_text.as_deref(), Some("don't"));
+    }
+
+    #[test]
+    fn simplified_mode_filters_traditional_only_candidates_and_keeps_standard_simplified() {
+        let mut lex = build_seed_lexicon();
+        lex.add_word("詞", "ci", -2.5, false);
+        lex.add_word("词", "ci", -3.0, false);
+        lex.add_word("於", "yu", -2.6, false);
+        lex.add_word("于", "yu", -2.9, false);
+        lex.add_word("鐘", "zhong", -2.5, false);
+        lex.add_word("钟", "zhong", -2.8, false);
+        lex.add_word("哪吒", "ne'zha", -3.0, false);
+        lex.add_word("著名", "zhu'ming", -3.0, false);
+        lex.add_word("覆盖", "fu'gai", -3.0, false);
+        lex.finalize();
+
+        let mut engine = Engine::new(lex, UserDict::new());
+        engine.on_focus_change("notepad.exe", 18);
+
+        // Simplified mode: Traditional-only chars (`詞`, `於`, `鐘`) are hidden completely
+        let snap_ci = engine.type_ascii("ci");
+        assert!(snap_ci.page_candidates.iter().any(|c| c.text == "词"));
+        assert!(!snap_ci.page_candidates.iter().any(|c| c.text == "詞"));
+
+        engine.clear_composition();
+        let snap_yu = engine.type_ascii("yu");
+        assert!(snap_yu.page_candidates.iter().any(|c| c.text == "于"));
+        assert!(!snap_yu.page_candidates.iter().any(|c| c.text == "於"));
+
+        engine.clear_composition();
+        let snap_zhong = engine.type_ascii("zhong");
+        assert!(snap_zhong.page_candidates.iter().any(|c| c.text == "钟"));
+        assert!(!snap_zhong.page_candidates.iter().any(|c| c.text == "鐘"));
+
+        // Standard Simplified words containing `吒` / `著` / `覆` must remain intact
+        for (py, expected) in [("nezha", "哪吒"), ("zhuming", "著名"), ("fugai", "覆盖")] {
+            engine.clear_composition();
+            let s = engine.type_ascii(py);
+            assert!(
+                s.page_candidates.iter().any(|c| c.text == expected),
+                "expected standard Simplified word {expected} for {py}"
+            );
+        }
+
+        // Explicitly switching to Traditional mode restores Traditional output
+        engine.clear_composition();
+        engine.state_mgr.toggle_traditional();
+        let snap_trad = engine.type_ascii("ci");
+        assert!(snap_trad.page_candidates.iter().any(|c| c.text == "詞"));
     }
 }

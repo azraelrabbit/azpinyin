@@ -540,7 +540,9 @@ pub fn decode_cached(
 
 /// Relative collocation lift (`>= 0.0`) from already-committed external text before the caret.
 /// Never penalizes a fresh word when the preceding text in the editor happens to be unrelated
-/// (e.g. typing `huozhe` after `换`), while still boosting genuine cross-commit collocations.
+/// (e.g. typing `huozhe` after `换`), and requires a genuinely strong `.gram` collocation so
+/// weak coincidences after generic function words (e.g. `还有` + `cipin` -> `次品`) never
+/// overturn higher-frequency modern words (`词频`).
 fn external_context_lift(
     prev_ctx: &str,
     span: &WordSpan,
@@ -552,14 +554,18 @@ fn external_context_lift(
     }
     let mut lift = 0.0f32;
     if let Some(gm) = gram {
-        let floor = gm.non_collocation_score();
         let sc = gm.transition_score(prev_ctx, &span.text, false);
-        if sc > floor + 0.05 {
-            lift += (sc - floor) * 0.45;
+        // External text before the caret is a soft cross-commit hint (often ending in generic
+        // words like `还有` / `没有` / `这个`). Keep static `.gram` lift conservative so corpus-biased
+        // hits (e.g. `有次品`) don't overturn higher-frequency words (`词频`), while user-learned
+        // bigrams remain strong below.
+        const STRONG_EXT_THRESHOLD: f32 = -0.35;
+        if sc > STRONG_EXT_THRESHOLD {
+            lift += ((sc - STRONG_EXT_THRESHOLD) * 0.25).min(0.25);
         }
     }
     lift += active_user.bigram_bonus(prev_ctx, &span.text) * 0.6;
-    lift.min(1.4)
+    lift.min(1.0)
 }
 
 #[allow(clippy::too_many_arguments)]

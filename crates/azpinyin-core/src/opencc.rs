@@ -4,7 +4,7 @@
 //! `TWPhrases`, `TWVariants`) embedded cleanly at compile time and lazily initialized on first
 //! Traditional-mode use (0 bytes heap overhead while in Simplified Chinese mode).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const ST_CHARS_TSV: &str = include_str!("../data/opencc/st_chars.tsv");
@@ -153,6 +153,66 @@ fn convert_stage(
         }
     }
     out
+}
+
+static TRAD_ONLY_CHARS: OnceLock<HashSet<char>> = OnceLock::new();
+
+fn traditional_only_char_set() -> &'static HashSet<char> {
+    TRAD_ONLY_CHARS.get_or_init(|| {
+        let mut sources: HashSet<char> = HashSet::with_capacity(4096);
+        let mut targets: HashSet<char> = HashSet::with_capacity(4500);
+        for line in ST_CHARS_TSV.lines() {
+            if let Some((k, v)) = line.split_once('\t') {
+                if k.chars().count() == 1 {
+                    let src = k.chars().next().unwrap();
+                    sources.insert(src);
+                    if v.chars().count() == 1 {
+                        let dst = v.chars().next().unwrap();
+                        if dst != src {
+                            targets.insert(dst);
+                        }
+                    }
+                }
+            }
+        }
+        // Also collect secondary 1-to-many Traditional characters from `st_phrases.tsv` and
+        // `tw_variants.tsv` (e.g. `髮`, `複`, `鐘`, `鬆`, `錶`, `係`, `繫`, `製`, `裡`, `爲`).
+        for table in [TW_VARIANTS_TSV, ST_PHRASES_TSV] {
+            for line in table.lines() {
+                if let Some((k, v)) = line.split_once('\t') {
+                    if k.chars().count() == v.chars().count() {
+                        for (a, b) in k.chars().zip(v.chars()) {
+                            if a != b && !b.is_ascii() {
+                                targets.insert(b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Include rare Traditional variants absent from the one-way S->T tables.
+        targets.insert('衞');
+        targets.insert('眞');
+
+        // Keep every Simplified source character and every standard Simplified character from
+        // GB/8105 (e.g. `吒` in 哪吒, `著` in 著名, `覆` in 覆盖, `乾` in 乾坤, `藉` in 慰藉,
+        // `瞭` in 瞭望, `才`, `核`, `梁`, `像`, `座`, `待`) strictly allowed in Simplified mode.
+        const STANDARD_SIMPLIFIED_KEEP: &str =
+            "乾俱像剋劄吒哩座彷待徵才昇核梁檵氾澂濛爇甦甯瞭脩著蒐薰薳薹藉覆谿";
+        targets.retain(|ch| !sources.contains(ch) && !STANDARD_SIMPLIFIED_KEEP.contains(*ch));
+        targets
+    })
+}
+
+/// Returns `true` if `ch` is a Traditional-only character (e.g. `詞`, `後`, `帶`, `餘`, `於`)
+/// that has a distinct Simplified form and is not itself a standard Simplified character.
+pub fn is_traditional_only_char(ch: char) -> bool {
+    !ch.is_ascii() && traditional_only_char_set().contains(&ch)
+}
+
+/// Returns `true` if `s` contains any Traditional-only character.
+pub fn contains_traditional_only_char(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(is_traditional_only_char)
 }
 
 /// Convert Simplified Chinese text into Traditional Chinese (`Standard` s2t or `Taiwan` s2twp).

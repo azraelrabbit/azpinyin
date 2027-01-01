@@ -139,7 +139,9 @@ impl Default for AppConfig {
             gram_model: "auto".to_string(),
             fuzzy: FuzzyConfig::none(),
             key_toggle_punctuation: "Ctrl+.".to_string(),
-            key_toggle_traditional: "Ctrl+Shift+F".to_string(),
+            // Disabled by default so we never hijack IDE/browser Global Search (`Ctrl+Shift+F`)
+            // and silently flip windows into Traditional Chinese mode.
+            key_toggle_traditional: String::new(),
             toggle_lang_ctrl_space: !cfg!(target_os = "linux"),
             toggle_lang_ctrl_shift: cfg!(target_os = "macos"),
             toggle_lang_shift: cfg!(target_os = "linux"),
